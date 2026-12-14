@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod common;
 pub mod db_interface;
+pub mod melutils_import;
 
 use anyhow::{Error, Result};
 
@@ -37,7 +38,13 @@ async fn main() -> Result<()> {
     // FrameworkOptions contains all of poise's configuration option in one struct
     // Every option can be omitted to use its default value
     let options = poise::FrameworkOptions {
-        commands: vec![commands::help(), commands::register(), commands::r#macro(), commands::macros()],
+        commands: vec![
+            commands::help(),
+            commands::register(),
+            commands::import_melutils(),
+            commands::r#macro(),
+            commands::macros(),
+        ],
         // prefix_options: poise::PrefixFrameworkOptions {
         //     prefix: None,
         //     mention_as_prefix: true,
