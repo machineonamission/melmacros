@@ -330,7 +330,7 @@ pub enum ContextType {
     Guild,
 }
 
-#[poise::command(slash_command, subcommands("add_macro", "delete_macro", "edit_macro", "alias_macro", "unalias_macro", "list_macros", "group"))]
+#[poise::command(slash_command, subcommands("add_macro", "delete_macro", "edit_macro", "move_macro", "alias_macro", "unalias_macro", "list_macros", "group"))]
 pub async fn macros(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
@@ -567,6 +567,60 @@ pub async fn edit_macro(
 
     ctx.reply(format!("Edited `{}` in `{}`.", m.name, group_value(&g)))
         .await?;
+    Ok(())
+}
+
+/// Move a macro to another group (write access needed on both; aliases come with it)
+#[poise::command(slash_command, rename = "move")]
+pub async fn move_macro(
+    ctx: Context<'_>,
+    #[description = "The macro to move (name or alias)"] name: String,
+    #[description = "The group to move it into"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    to_group: String,
+    #[description = "The group it's in now (if you have it in more than one)"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    from_group: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    // find_writable_macro enforces write perms on the source group (Manage
+    // Server for guild groups); resolve_group does the same for the target.
+    let (m, from) = find_writable_macro(&ctx, &name, from_group.as_deref()).await?;
+    let to = resolve_group(&ctx, Some(&to_group)).await?;
+    if to.group.id == from.group.id {
+        bail!("`{}` is already in `{}`.", m.name, group_value(&from));
+    }
+
+    // names and aliases share the namespace within a group, so the whole
+    // family of names must be free in the destination
+    if macro_name_taken(db, to.group.id, &m.name).await? {
+        bail!("`{}` already exists in `{}`.", m.name, group_value(&to));
+    }
+    let aliases = Alias::Entity::find()
+        .filter(Alias::Column::MacroId.eq(m.id))
+        .all(db)
+        .await?;
+    for alias in &aliases {
+        if macro_name_taken(db, to.group.id, &alias.name).await? {
+            bail!(
+                "Alias `{}` (of `{}`) is already taken in `{}`.",
+                alias.name,
+                m.name,
+                group_value(&to)
+            );
+        }
+    }
+
+    let mut am = m.clone().into_active_model();
+    am.group_id = Set(to.group.id);
+    am.update(db).await?;
+
+    ctx.reply(format!(
+        "Moved `{}` to `{}`.",
+        m.name,
+        display_group(&to.group, &to.owner)
+    ))
+    .await?;
     Ok(())
 }
 
