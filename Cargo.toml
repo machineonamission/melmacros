@@ -11,6 +11,7 @@ anyhow = "1.0.100"
 poise = "0.6.1"
 sea-orm = { version = "=2.0.0-rc.37", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros",
     "with-chrono", "with-json", "schema-sync", "entity-registry"]}
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serenity = "0.12.5"
 strsim = "0.11.1"

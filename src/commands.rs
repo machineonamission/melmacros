@@ -5,8 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
 use serenity::all::{
-    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, CreateEmbedAuthor,
-    CreateEmbedFooter, InteractionContext,
+    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateAttachment, CreateEmbed,
+    CreateEmbedAuthor, CreateEmbedFooter, InteractionContext,
 };
 
 use crate::db_interface::{
@@ -121,10 +121,22 @@ pub async fn r#macro(
                     .embed(embed),
             )
             .await?;
+        } else if let Some(bytes) = download_video(url).await {
+            // Discord never renders arbitrary video URLs inside embeds, but an
+            // *attachment* plays alongside embeds just fine — so re-host the
+            // clip in one message with the attribution embed.
+            let attachment = CreateAttachment::bytes(bytes, filename_from_url(url));
+            ctx.send(
+                poise::CreateReply::default()
+                    .attachment(attachment)
+                    .allowed_mentions(CreateAllowedMentions::default())
+                    .embed(attribution_embed),
+            )
+            .await?;
         } else {
-            // URL alone → Discord renders the native preview (video player,
-            // tenor gif, etc.). Attribution must be a separate message because
-            // any embed on the message suppresses that preview.
+            // No preview we can co-attach (too big, not a video file, download
+            // failed): the URL alone gets Discord's native preview, and the
+            // attribution must ride in a separate message.
             ctx.send(
                 poise::CreateReply::default()
                     .content(url)
@@ -174,6 +186,42 @@ fn image_url(url: &str) -> Option<&str> {
         .iter()
         .find(|ext| path.ends_with(&format!(".{ext}")))
         .map(|_| url)
+}
+
+/// Download a linked video file so it can be *attached* (attachments coexist
+/// with embeds, link previews don't). `None` if it isn't a video-ish URL, is
+/// too big, or the download fails — callers fall back to posting the URL.
+async fn download_video(url: &str) -> Option<Vec<u8>> {
+    const MAX: u64 = 20 * 1024 * 1024; // stay under Discord's 25MB bot upload cap
+    let path = url
+        .split_once(['?', '#'])
+        .map_or(url, |(p, _)| p)
+        .to_lowercase();
+    const VIDEO_EXTS: [&str; 3] = ["mp4", "webm", "mov"];
+    if !VIDEO_EXTS.iter().any(|ext| path.ends_with(&format!(".{ext}"))) {
+        return None;
+    }
+    let resp = reqwest::get(url).await.ok()?;
+    if resp.content_length().is_some_and(|len| len > MAX) {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() as u64 > MAX {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
+/// Attachment filename for a URL's tail (keeping the extension so Discord
+/// knows what it is).
+fn filename_from_url(url: &str) -> String {
+    let path = url.split_once(['?', '#']).map_or(url, |(p, _)| p);
+    let tail = path.rsplit('/').next().unwrap_or("video");
+    if tail.contains('.') {
+        tail.to_owned()
+    } else {
+        format!("{tail}.mp4")
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, poise::ChoiceParameter)]
