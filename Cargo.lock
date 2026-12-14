@@ -1595,6 +1595,7 @@ name = "melmacros"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "percent-encoding",
  "poise",
  "reqwest",
  "sea-orm",

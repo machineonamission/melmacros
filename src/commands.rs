@@ -5,8 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
 use serenity::all::{
-    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateAttachment, CreateEmbed,
-    CreateEmbedAuthor, CreateEmbedFooter, InteractionContext,
+    Attachment, AuthorizingIntegrationOwner, ChannelId, CreateAllowedMentions, CreateAttachment,
+    CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, InteractionContext, MessageId,
 };
 
 use crate::db_interface::{
@@ -109,10 +109,33 @@ pub async fn r#macro(
         .author(CreateEmbedAuthor::new(invoker_name.clone()).icon_url(invoker_avatar.clone()));
 
     if let Some(url) = single_url(&contents) {
-        if let Some(image) = image_url(url) {
+        // `cdn.discordapp.com/attachments/...` links carry a signed
+        // `?ex=<hex unix expiry>` param: the URL *looks* dead once that
+        // lapses, and is only truly dead if the source message was deleted.
+        // So resolve Discord CDN links through the API first — a live
+        // attachment hands us a freshly-signed URL, the authoritative
+        // content-type, and the real size, which beats extension guessing
+        // and never re-hosts a 404 body as a "video". When we can't resolve
+        // (deleted, no access, or just an expired token on a link we can't
+        // see), we post the canonical (query-stripped) URL: Discord re-signs
+        // attachment URLs itself when embedding bare links.
+        let live = resolve_discord_attachment(&ctx, url).await;
+        let media_url = live
+            .as_ref()
+            .map(|a| a.url.clone())
+            .unwrap_or_else(|| canonical_url(url));
+        let content_type = live
+            .as_ref()
+            .and_then(|a| a.content_type.clone())
+            .or_else(|| guess_content_type(url));
+        let is_image = content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"));
+        let is_video = content_type.as_deref().is_some_and(|ct| ct.starts_with("video/"));
+        let small_enough = live.as_ref().is_none_or(|a| u64::from(a.size) <= MAX_VIDEO_BYTES);
+
+        if is_image {
             let embed = CreateEmbed::default()
-                .url(image)
-                .image(image)
+                .url(media_url.clone())
+                .image(media_url)
                 .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
                 .footer(CreateEmbedFooter::new(format!("{display} · by {creator}")));
             ctx.send(
@@ -121,34 +144,35 @@ pub async fn r#macro(
                     .embed(embed),
             )
             .await?;
-        } else if let Some(bytes) = download_video(url).await {
+        } else if is_video && small_enough {
             // Discord never renders arbitrary video URLs inside embeds, but an
             // *attachment* plays alongside embeds just fine — so re-host the
             // clip in one message with the attribution embed.
-            let attachment = CreateAttachment::bytes(bytes, filename_from_url(url));
-            ctx.send(
-                poise::CreateReply::default()
-                    .attachment(attachment)
-                    .allowed_mentions(CreateAllowedMentions::default())
-                    .embed(attribution_embed),
-            )
-            .await?;
+            let bytes = match &live {
+                Some(a) => a.download().await.ok(),
+                None => download_video(&media_url).await,
+            };
+            if let Some(bytes) = bytes {
+                let filename = live
+                    .as_ref()
+                    .map(|a| a.filename.clone())
+                    .unwrap_or_else(|| filename_from_url(url));
+                let attachment = CreateAttachment::bytes(bytes, filename);
+                ctx.send(
+                    poise::CreateReply::default()
+                        .attachment(attachment)
+                        .allowed_mentions(CreateAllowedMentions::default())
+                        .embed(attribution_embed),
+                )
+                .await?;
+            } else {
+                send_url_with_attribution(ctx, &media_url, attribution_embed).await?;
+            }
         } else {
             // No preview we can co-attach (too big, not a video file, download
             // failed): the URL alone gets Discord's native preview, and the
             // attribution must ride in a separate message.
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(url)
-                    .allowed_mentions(CreateAllowedMentions::default()),
-            )
-            .await?;
-            ctx.send(
-                poise::CreateReply::default()
-                    .allowed_mentions(CreateAllowedMentions::default())
-                    .embed(attribution_embed),
-            )
-            .await?;
+            send_url_with_attribution(ctx, &media_url, attribution_embed).await?;
         }
     } else {
         ctx.send(
@@ -174,35 +198,100 @@ fn single_url(contents: &str) -> Option<&str> {
     }
 }
 
-/// If the URL points at a still-image format Discord renders in embeds, return
-/// it. (Videos do NOT render in embed image fields — they need native previews.)
-fn image_url(url: &str) -> Option<&str> {
+/// Re-host size cap for videos: stay under Discord's 25MB bot upload limit.
+const MAX_VIDEO_BYTES: u64 = 20 * 1024 * 1024;
+
+/// If `url` is a Discord CDN attachment link
+/// (`cdn.discordapp.com/attachments/{channel}/{message}/{filename}`), resolve
+/// it through the HTTP API into a live `Attachment` object.
+///
+/// The signed `?ex=<hex unix expiry>` param baked into these URLs lapses
+/// constantly, but the attachment itself only dies with its source message —
+/// and a fetched message hands back freshly-signed URLs, the authoritative
+/// content-type, and the real size. `None` if it isn't a CDN attachment link,
+/// the source message was deleted, or we can't see the channel; in that case
+/// the link is genuinely dead or unresolvable and callers fall back to
+/// posting the bare URL (Discord re-signs attachment URLs itself when it
+/// embeds bare links, if the attachment still exists).
+async fn resolve_discord_attachment(
+    ctx: &Context<'_>,
+    url: &str,
+) -> Option<Attachment> {
+    let path = url.split_once(['?', '#']).map_or(url, |(p, _)| p);
+    let mut segs = path
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/');
+    if segs.next()? != "cdn.discordapp.com" || segs.next()? != "attachments" {
+        return None;
+    }
+    let channel = ChannelId::new(segs.next()?.parse().ok()?);
+    let message = MessageId::new(segs.next()?.parse().ok()?);
+    let filename = percent_encoding::percent_decode_str(segs.next()?)
+        .decode_utf8_lossy()
+        .into_owned();
+    let msg = ctx.http().get_message(channel, message).await.ok()?;
+    msg.attachments.into_iter().find(|a| a.filename == filename)
+}
+
+/// Strip the query (signed `?ex=` etc.) and fragment from a URL so Discord's
+/// own embed pipeline gets the canonical link and re-signs it as needed.
+fn canonical_url(url: &str) -> String {
+    url.split_once(['?', '#'])
+        .map_or_else(|| url.to_owned(), |(p, _)| p.to_owned())
+}
+
+/// Best-effort MIME type from a URL's extension, used only when there is no
+/// live attachment object to ask.
+fn guess_content_type(url: &str) -> Option<String> {
     let path = url
         .split_once(['?', '#'])
         .map_or(url, |(p, _)| p)
         .to_lowercase();
-    const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-    IMAGE_EXTS
-        .iter()
-        .find(|ext| path.ends_with(&format!(".{ext}")))
-        .map(|_| url)
+    const EXTS: [(&str, &str); 8] = [
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".gif", "image/gif"),
+        (".webp", "image/webp"),
+        (".mp4", "video/mp4"),
+        (".webm", "video/webm"),
+        (".mov", "video/quicktime"),
+    ];
+    EXTS.iter()
+        .find(|(ext, _)| path.ends_with(ext))
+        .map(|(_, ct)| (*ct).to_owned())
+}
+
+/// Post the URL as a bare link (Discord renders the native preview) and the
+/// attribution as a follow-up message, since any embed on the same message
+/// suppresses link previews.
+async fn send_url_with_attribution<'a>(
+    ctx: Context<'a>,
+    url: &str,
+    attribution: CreateEmbed,
+) -> Result<()> {
+    ctx.send(
+        poise::CreateReply::default()
+            .content(url)
+            .allowed_mentions(CreateAllowedMentions::default()),
+    )
+    .await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .allowed_mentions(CreateAllowedMentions::default())
+            .embed(attribution),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Download a linked video file so it can be *attached* (attachments coexist
 /// with embeds, link previews don't). `None` if it isn't a video-ish URL, is
 /// too big, or the download fails — callers fall back to posting the URL.
 async fn download_video(url: &str) -> Option<Vec<u8>> {
-    const MAX: u64 = 20 * 1024 * 1024; // stay under Discord's 25MB bot upload cap
-    let path = url
-        .split_once(['?', '#'])
-        .map_or(url, |(p, _)| p)
-        .to_lowercase();
-    const VIDEO_EXTS: [&str; 3] = ["mp4", "webm", "mov"];
-    if !VIDEO_EXTS.iter().any(|ext| path.ends_with(&format!(".{ext}"))) {
-        return None;
-    }
     let resp = reqwest::get(url).await.ok()?.error_for_status().ok()?;
-    // Discord 404s on dead CDN links return a tiny text/plain error body;
+    // Dead links (e.g. 404'd Discord CDN attachments) return a tiny text body;
     // don't re-host that as a "video".
     if !resp
         .headers()
@@ -212,11 +301,11 @@ async fn download_video(url: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    if resp.content_length().is_some_and(|len| len > MAX) {
+    if resp.content_length().is_some_and(|len| len > MAX_VIDEO_BYTES) {
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() as u64 > MAX {
+    if bytes.len() as u64 > MAX_VIDEO_BYTES {
         return None;
     }
     Some(bytes.to_vec())
