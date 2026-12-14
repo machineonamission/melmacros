@@ -514,7 +514,9 @@ pub async fn add_macro(
 #[poise::command(slash_command, rename = "delete")]
 pub async fn delete_macro(
     ctx: Context<'_>,
-    #[description = "The macro to delete"] name: String,
+    #[description = "The macro to delete"]
+    #[autocomplete = "owned_macro_autocomplete"]
+    name: String,
     #[description = "The group it's in (if you have it in more than one)"]
     #[autocomplete = "owned_groups_autocomplete"]
     group: Option<String>,
@@ -534,7 +536,9 @@ pub async fn delete_macro(
 #[poise::command(slash_command, rename = "edit")]
 pub async fn edit_macro(
     ctx: Context<'_>,
-    #[description = "The macro to edit"] name: String,
+    #[description = "The macro to edit"]
+    #[autocomplete = "owned_macro_autocomplete"]
+    name: String,
     #[description = "New contents (text or media *link*)"] contents: Option<String>,
     #[description = "New name"] new_name: Option<String>,
     #[description = "The group it's in"]
@@ -574,13 +578,17 @@ pub async fn edit_macro(
 #[poise::command(slash_command, rename = "move")]
 pub async fn move_macro(
     ctx: Context<'_>,
-    #[description = "The macro to move (name or alias)"] name: String,
+    #[description = "The macro to move (name or alias)"]
+    #[autocomplete = "owned_macro_autocomplete"]
+    name: String,
     #[description = "The group to move it into"]
     #[autocomplete = "owned_groups_autocomplete"]
     to_group: String,
     #[description = "The group it's in now (if you have it in more than one)"]
     #[autocomplete = "owned_groups_autocomplete"]
     from_group: Option<String>,
+    #[description = "Copy instead of move: leave the original in place"]
+    copy: Option<bool>,
 ) -> Result<()> {
     let db = &ctx.data().db;
     // find_writable_macro enforces write perms on the source group (Manage
@@ -611,16 +619,44 @@ pub async fn move_macro(
         }
     }
 
-    let mut am = m.clone().into_active_model();
-    am.group_id = Set(to.group.id);
-    am.update(db).await?;
-
-    ctx.reply(format!(
-        "Moved `{}` to `{}`.",
-        m.name,
-        display_group(&to.group, &to.owner)
-    ))
-    .await?;
+    if copy.unwrap_or(false) {
+        // Clone the macro (and its aliases) into the destination; the source
+        // is untouched, so the copier becomes the new macro's creator.
+        let copy_m = Macro::ActiveModel {
+            group_id: Set(to.group.id),
+            creator_id: Set(ctx.author().id.get() as i64),
+            name: Set(m.name.clone()),
+            contents: Set(m.contents.clone()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+        for alias in &aliases {
+            Alias::ActiveModel {
+                macro_id: Set(copy_m.id),
+                name: Set(alias.name.clone()),
+                ..Default::default()
+            }
+            .insert(db)
+            .await?;
+        }
+        ctx.reply(format!(
+            "Copied `{}` into `{}`.",
+            m.name,
+            display_group(&to.group, &to.owner)
+        ))
+        .await?;
+    } else {
+        let mut am = m.clone().into_active_model();
+        am.group_id = Set(to.group.id);
+        am.update(db).await?;
+        ctx.reply(format!(
+            "Moved `{}` to `{}`.",
+            m.name,
+            display_group(&to.group, &to.owner)
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -628,7 +664,9 @@ pub async fn move_macro(
 #[poise::command(slash_command, rename = "alias")]
 pub async fn alias_macro(
     ctx: Context<'_>,
-    #[description = "The macro to alias (name or existing alias)"] name: String,
+    #[description = "The macro to alias (name or existing alias)"]
+    #[autocomplete = "owned_macro_autocomplete"]
+    name: String,
     #[description = "The new alias"] alias: String,
     #[description = "The group it's in"]
     #[autocomplete = "owned_groups_autocomplete"]
@@ -659,7 +697,9 @@ pub async fn alias_macro(
 #[poise::command(slash_command, rename = "unalias")]
 pub async fn unalias_macro(
     ctx: Context<'_>,
-    #[description = "The macro to unalias (name or existing alias)"] name: String,
+    #[description = "The macro to unalias (name or existing alias)"]
+    #[autocomplete = "owned_macro_autocomplete"]
+    name: String,
     #[description = "The alias to remove"] alias: String,
     #[description = "The group it's in"]
     #[autocomplete = "owned_groups_autocomplete"]
@@ -974,6 +1014,30 @@ pub async fn owned_groups_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<S
         return vec![];
     };
     filter_values(groups.iter().map(group_value), partial)
+}
+
+/// Macro names (and aliases) in the acting user's *writable* groups — used by
+/// the management commands, which reject subscribed groups anyway. Bare names
+/// are what `find_writable_macro` wants; ambiguity across groups is resolved
+/// by its own "pass the group explicitly" error.
+pub async fn owned_macro_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
+    let ids = ids(&ctx);
+    let Ok(groups) = owned_groups(&ctx.data().db, &ids).await else {
+        return vec![];
+    };
+    let mut names: Vec<String> = vec![];
+    for g in &groups {
+        let Ok(macros) = macros_in_group(&ctx.data().db, g.group.id).await else {
+            continue;
+        };
+        for (m, aliases) in macros {
+            names.push(m.name);
+            names.extend(aliases.into_iter().map(|a| a.name));
+        }
+    }
+    names.sort_unstable_by_key(|n| n.to_lowercase());
+    names.dedup_by_key(|n| n.to_lowercase());
+    filter_values(names.into_iter(), partial)
 }
 
 pub async fn accessible_groups_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
