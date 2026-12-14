@@ -97,7 +97,7 @@ pub async fn r#macro(
 
     if let Some(url) = media_url(&contents) {
         let embed = CreateEmbed::default()
-            .url(url.clone())
+            .url(url)
             .image(url)
             .footer(CreateEmbedFooter::new(attribution));
         ctx.send(
