@@ -98,58 +98,82 @@ pub async fn r#macro(
         .unwrap_or_else(|| ctx.author().default_avatar_url());
 
     // Discord only auto-embeds bare URLs in message content when the message
-    // has NO embeds — so the attribution embed below would kill a media preview.
-    // Single media URLs therefore go into an image embed with the attribution
-    // in its footer. Anything else (text, mixed links) can't auto-embed anyway,
-    // so it rides as plain content with the attribution embed underneath.
+    // has NO embeds. Images go into the embed itself (`.image()` renders them
+    // big), but videos and other link previews only play as a *native* preview
+    // when the URL rides alone — for those, the attribution follows as a small
+    // second message. Anything else (text, mixed links) can't auto-embed
+    // anyway, so it rides as plain content with the attribution embed.
     let contents = top.macro_.contents.trim().to_owned();
-    let attribution = format!("{display} · by {creator}");
+    let attribution_embed = CreateEmbed::default()
+        .description(format!("**{display}** · by **{creator}**"))
+        .author(CreateEmbedAuthor::new(invoker_name.clone()).icon_url(invoker_avatar.clone()));
 
-    if let Some(url) = media_url(&contents) {
-        let embed = CreateEmbed::default()
-            .url(url)
-            .image(url)
-            .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
-            .footer(CreateEmbedFooter::new(attribution));
-        ctx.send(
-            poise::CreateReply::default()
-                .allowed_mentions(CreateAllowedMentions::default())
-                .embed(embed),
-        )
-        .await?;
+    if let Some(url) = single_url(&contents) {
+        if let Some(image) = image_url(url) {
+            let embed = CreateEmbed::default()
+                .url(image)
+                .image(image)
+                .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
+                .footer(CreateEmbedFooter::new(format!("{display} · by {creator}")));
+            ctx.send(
+                poise::CreateReply::default()
+                    .allowed_mentions(CreateAllowedMentions::default())
+                    .embed(embed),
+            )
+            .await?;
+        } else {
+            // URL alone → Discord renders the native preview (video player,
+            // tenor gif, etc.). Attribution must be a separate message because
+            // any embed on the message suppresses that preview.
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(url)
+                    .allowed_mentions(CreateAllowedMentions::default()),
+            )
+            .await?;
+            ctx.send(
+                poise::CreateReply::default()
+                    .allowed_mentions(CreateAllowedMentions::default())
+                    .embed(attribution_embed),
+            )
+            .await?;
+        }
     } else {
-        let embed = CreateEmbed::default()
-            .description(format!("**{display}** · by **{creator}**"))
-            .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar));
         ctx.send(
             poise::CreateReply::default()
                 .content(ellipsize(contents, 1990))
                 .allowed_mentions(CreateAllowedMentions::default())
-                .embed(embed),
+                .embed(attribution_embed),
         )
         .await?;
     }
     Ok(())
 }
 
-/// If `contents` is exactly one URL to an image/video Discord can render in an
-/// embed, return it.
-fn media_url(contents: &str) -> Option<&str> {
+/// If `contents` is exactly one http(s) URL, return it.
+fn single_url(contents: &str) -> Option<&str> {
     if contents.contains(char::is_whitespace) {
         return None;
     }
-    if !contents.starts_with("http://") && !contents.starts_with("https://") {
-        return None;
+    if contents.starts_with("http://") || contents.starts_with("https://") {
+        Some(contents)
+    } else {
+        None
     }
-    let path = contents
+}
+
+/// If the URL points at a still-image format Discord renders in embeds, return
+/// it. (Videos do NOT render in embed image fields — they need native previews.)
+fn image_url(url: &str) -> Option<&str> {
+    let path = url
         .split_once(['?', '#'])
-        .map_or(contents, |(p, _)| p)
+        .map_or(url, |(p, _)| p)
         .to_lowercase();
-    const MEDIA_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "mp4"];
-    MEDIA_EXTS
+    const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+    IMAGE_EXTS
         .iter()
         .find(|ext| path.ends_with(&format!(".{ext}")))
-        .map(|_| contents)
+        .map(|_| url)
 }
 
 #[derive(Debug, Default, Clone, Copy, poise::ChoiceParameter)]
@@ -796,5 +820,24 @@ pub async fn register(ctx: Context<'_>) -> Result<()> {
     .await?;
     ctx.say(format!("{} commands registered!", reg.len()))
         .await?;
+    Ok(())
+}
+
+/// Import melutils macros from a melutils sqlite file (dev tool, re-runnable).
+#[poise::command(slash_command, owners_only)]
+pub async fn import_melutils(
+    ctx: Context<'_>,
+    #[description = "Path to the melutils sqlite database file"] path: String,
+) -> Result<()> {
+    let report = crate::melutils_import::import_melutils(
+        &ctx.data().db,
+        &ctx.serenity_context().http,
+        &path,
+    )
+    .await;
+    match report {
+        Ok(report) => ctx.reply(ellipsize(report, 1990)).await?,
+        Err(e) => ctx.reply(format!("Import failed: {e:#}")).await?,
+    };
     Ok(())
 }
