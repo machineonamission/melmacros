@@ -5,8 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
 use serenity::all::{
-    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
-    InteractionContext,
+    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, CreateEmbedAuthor,
+    CreateEmbedFooter, InteractionContext,
 };
 
 use crate::db_interface::{
@@ -84,21 +84,32 @@ pub async fn r#macro(
         .map(|c| c.name.as_str())
         .unwrap_or("unknown");
 
+    // The invoker is shown as the embed author with their avatar; in guild
+    // contexts prefer the member's guild avatar/nickname over the global one.
+    let invoker_member = ctx.author_member().await;
+    let invoker_name = invoker_member
+        .as_ref()
+        .map(|m| m.display_name().to_owned())
+        .unwrap_or_else(|| ctx.author().display_name().to_owned());
+    let invoker_avatar = invoker_member
+        .as_ref()
+        .and_then(|m| m.avatar_url())
+        .or_else(|| ctx.author().avatar_url())
+        .unwrap_or_else(|| ctx.author().default_avatar_url());
+
     // Discord only auto-embeds bare URLs in message content when the message
     // has NO embeds — so the attribution embed below would kill a media preview.
     // Single media URLs therefore go into an image embed with the attribution
     // in its footer. Anything else (text, mixed links) can't auto-embed anyway,
     // so it rides as plain content with the attribution embed underneath.
     let contents = top.macro_.contents.trim().to_owned();
-    let attribution = format!(
-        "{display} · by {creator} · invoked by {}",
-        ctx.author().display_name()
-    );
+    let attribution = format!("{display} · by {creator}");
 
     if let Some(url) = media_url(&contents) {
         let embed = CreateEmbed::default()
             .url(url)
             .image(url)
+            .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
             .footer(CreateEmbedFooter::new(attribution));
         ctx.send(
             poise::CreateReply::default()
@@ -107,10 +118,9 @@ pub async fn r#macro(
         )
         .await?;
     } else {
-        let embed = CreateEmbed::default().description(format!(
-            "**{display}** · by **{creator}** · invoked by **{}**",
-            ctx.author().display_name()
-        ));
+        let embed = CreateEmbed::default()
+            .description(format!("**{display}** · by **{creator}**"))
+            .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar));
         ctx.send(
             poise::CreateReply::default()
                 .content(ellipsize(contents, 1990))
