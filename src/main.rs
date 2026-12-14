@@ -82,15 +82,18 @@ async fn main() -> Result<()> {
     };
 
     let config = config::load_config().await?;
+    let token = config.token;
+    let guild_id = config.guild_id;
 
     let framework = poise::Framework::builder()
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
                 println!("Logged in as {}", _ready.user.name);
 
-                common::sync_commands(ctx, framework.options().commands.as_slice(), false).await?;
+                common::sync_commands(ctx, framework.options().commands.as_slice(), false, guild_id).await?;
                 Ok(Data {
                     db: db::init_db(config.database_url).await?,
+                    guild_id,
                 })
             })
         })
@@ -100,7 +103,7 @@ async fn main() -> Result<()> {
     let intents =
         serenity::GatewayIntents::non_privileged();
 
-    let client = serenity::ClientBuilder::new(config.token, intents)
+    let client = serenity::ClientBuilder::new(token, intents)
         .framework(framework)
         .await;
 

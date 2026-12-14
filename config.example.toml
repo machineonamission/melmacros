@@ -1,0 +1,13 @@
+# Copy to config.toml and fill in.
+
+# Discord bot token (bot application token, NOT the client secret)
+token = "YOUR-BOT-TOKEN"
+
+# SQLite database; created automatically on first run
+database_url = "sqlite://melmacros.db?mode=rwc"
+
+# Optional: register slash commands guild-locally in this guild only.
+# Strongly recommended for development (instant command propagation, and avoids
+# clobbering other bots' global commands if you share a test bot token).
+# Find the id with Developer Mode -> right-click server -> Copy Server ID.
+#guild_id = 123456789012345678
