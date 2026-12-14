@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
 use serenity::all::{
-    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, InteractionContext,
+    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
+    InteractionContext,
 };
 
 use crate::db_interface::{
@@ -83,23 +84,62 @@ pub async fn r#macro(
         .map(|c| c.name.as_str())
         .unwrap_or("unknown");
 
-    // Send contents as message content so Discord auto-embeds media links
-    // (CDN links from attachments are permanent as long as the source message
-    // lives). Attribution rides in a small embed below it.
+    // Discord only auto-embeds bare URLs in message content when the message
+    // has NO embeds — so the attribution embed below would kill a media preview.
+    // Single media URLs therefore go into an image embed with the attribution
+    // in its footer. Anything else (text, mixed links) can't auto-embed anyway,
+    // so it rides as plain content with the attribution embed underneath.
     let contents = top.macro_.contents.trim().to_owned();
-    let embed = CreateEmbed::default().description(format!(
-        "**{display}** · by **{creator}** · invoked by **{}**",
+    let attribution = format!(
+        "{display} · by {creator} · invoked by {}",
         ctx.author().display_name()
-    ));
+    );
 
-    ctx.send(
-        poise::CreateReply::default()
-            .content(ellipsize(contents, 1990))
-            .allowed_mentions(CreateAllowedMentions::default())
-            .embed(embed),
-    )
-    .await?;
+    if let Some(url) = media_url(&contents) {
+        let embed = CreateEmbed::default()
+            .url(url.clone())
+            .image(url)
+            .footer(CreateEmbedFooter::new(attribution));
+        ctx.send(
+            poise::CreateReply::default()
+                .allowed_mentions(CreateAllowedMentions::default())
+                .embed(embed),
+        )
+        .await?;
+    } else {
+        let embed = CreateEmbed::default().description(format!(
+            "**{display}** · by **{creator}** · invoked by **{}**",
+            ctx.author().display_name()
+        ));
+        ctx.send(
+            poise::CreateReply::default()
+                .content(ellipsize(contents, 1990))
+                .allowed_mentions(CreateAllowedMentions::default())
+                .embed(embed),
+        )
+        .await?;
+    }
     Ok(())
+}
+
+/// If `contents` is exactly one URL to an image/video Discord can render in an
+/// embed, return it.
+fn media_url(contents: &str) -> Option<&str> {
+    if contents.contains(char::is_whitespace) {
+        return None;
+    }
+    if !contents.starts_with("http://") && !contents.starts_with("https://") {
+        return None;
+    }
+    let path = contents
+        .split_once(['?', '#'])
+        .map_or(contents, |(p, _)| p)
+        .to_lowercase();
+    const MEDIA_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "mp4"];
+    MEDIA_EXTS
+        .iter()
+        .find(|ext| path.ends_with(&format!(".{ext}")))
+        .map(|_| contents)
 }
 
 #[derive(Debug, Default, Clone, Copy, poise::ChoiceParameter)]
