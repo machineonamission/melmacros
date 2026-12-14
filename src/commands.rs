@@ -1,11 +1,19 @@
 use crate::common::Context;
-// use crate::db::entity::macro_model;
-use crate::db::entity::prelude::{MacroGroup, Owner};
+use crate::db::entity::prelude::{Alias, Macro, MacroGroup};
+use crate::db_interface::{self, GroupWithOwner};
 use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, sea_query};
-use serenity::all::{AuthorizingIntegrationOwner, InteractionContext};
-use crate::db_interface::get_owned_groups;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
+use serenity::all::{
+    AuthorizingIntegrationOwner, CreateAllowedMentions, CreateEmbed, InteractionContext,
+};
+
+use crate::db_interface::{
+    accessible_groups, all_subscribable_groups, display_group, find_accessible_group,
+    find_group_ctx, find_macro_in_group, find_subscribable, get_or_create_owner, group_value,
+    macro_name_taken, macro_value, macros_in_group, owned_groups, scope_ids, search_macros,
+    subscribe, unsubscribe,
+};
 
 /// Show this help menu
 #[poise::command(slash_command)]
@@ -19,7 +27,7 @@ pub async fn help(
         poise::Context::Application(ctx),
         command.as_deref(),
         poise::builtins::HelpConfiguration {
-            // extra_text_at_bottom: "This is an example bot made to showcase features of my custom Discord bot framework",
+            extra_text_at_bottom: "Macros are invoked with `/macro <name>`. Name them however you like — `group/name` and `owner/group/name` also work.",
             ..Default::default()
         },
     )
@@ -27,39 +35,92 @@ pub async fn help(
     Ok(())
 }
 
+/// Owner ids that apply to this interaction (author + current guild, if any).
+fn ids(ctx: &Context<'_>) -> Vec<i64> {
+    scope_ids(ctx.author().id.get(), ctx.guild_id().map(|g| g.get()))
+}
+
+fn ellipsize(s: String, max: usize) -> String {
+    let mut chars = s.chars();
+    let short: String = chars.by_ref().take(max.saturating_sub(1)).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+/// Call a macro. Accepts `name`, `group/name` or `owner/group/name`.
 #[poise::command(slash_command)]
 pub async fn r#macro(
     ctx: Context<'_>,
-    #[description = "macro name"]
-    // #[autocomplete = "poise::builtins::autocomplete_command"]
+    #[description = "macro name (optionally group/name or owner/group/name)"]
+    #[autocomplete = "macro_autocomplete"]
     name: String,
 ) -> Result<()> {
-    let macros = get_owned_groups(
-        &ctx.data().db,
-        ctx.author().id.get(),
-        ctx.guild_id().map(|g| g.get()),
+    let matches = search_macros(&ctx.data().db, &ids(&ctx), &name, 25).await?;
+
+    let Some(top) = matches.first() else {
+        bail!("No macro found matching `{name}`.");
+    };
+
+    // If two results score the same, don't guess: ask.
+    if matches.len() > 1 && matches[1].score == top.score {
+        let list = matches
+            .iter()
+            .map(|m| format!("`{}`", db_interface::macro_display(m, &matches)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ctx.reply(format!("Multiple macros match `{name}` — be more specific:\n{list}"))
+            .await?;
+        return Ok(());
+    }
+
+    let display = db_interface::macro_display(top, &matches);
+    let creator = top
+        .creator
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or("unknown");
+
+    // Send contents as message content so Discord auto-embeds media links
+    // (CDN links from attachments are permanent as long as the source message
+    // lives). Attribution rides in a small embed below it.
+    let contents = top.macro_.contents.trim().to_owned();
+    let embed = CreateEmbed::default().description(format!(
+        "**{display}** · by **{creator}** · invoked by **{}**",
+        ctx.author().display_name()
+    ));
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(ellipsize(contents, 1990))
+            .allowed_mentions(CreateAllowedMentions::default())
+            .embed(embed),
     )
     .await?;
-    dbg!(&macros);
     Ok(())
 }
 
-#[derive(Debug, poise::ChoiceParameter)]
-enum ContextType {
+#[derive(Debug, Default, Clone, Copy, poise::ChoiceParameter)]
+pub enum ContextType {
+    #[default]
     User,
     Guild,
 }
 
-#[poise::command(slash_command, subcommands("add_macro", "delete", "edit", "group"))]
-pub async fn macros(ctx: Context<'_>) -> Result<()> {
+#[poise::command(slash_command, subcommands("add_macro", "delete_macro", "edit_macro", "alias_macro", "unalias_macro", "list_macros", "group"))]
+pub async fn macros(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
 
-#[poise::command(slash_command, subcommands("add_group"))]
-pub async fn group(ctx: Context<'_>) -> Result<()> {
+#[poise::command(slash_command, subcommands("add_group", "delete_group", "list_groups", "subscribe_macro", "unsubscribe_macro"))]
+pub async fn group(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
 
+/// Check the interaction is a guild interaction from an installed guild where the
+/// acting member can manage it.
 pub fn can_add_to_guild(ctx: &Context<'_>) -> Result<()> {
     if !matches!(
         ctx.interaction.context.ok_or(anyhow!("missing context"))?,
@@ -87,11 +148,88 @@ pub fn can_add_to_guild(ctx: &Context<'_>) -> Result<()> {
         .ok_or(anyhow!("missing permissions"))?
         .manage_guild()
     {
-        bail!("You need the Manage Server permission to create guild macros.");
+        bail!("You need the Manage Server permission to edit this server's macros.");
     }
     Ok(())
 }
 
+/// Resolve a group the acting user may write to: either by reference among their
+/// owned groups (guild groups require Manage Server), or their personal default.
+async fn resolve_group(
+    ctx: &Context<'_>,
+    reference: Option<&str>,
+) -> Result<GroupWithOwner> {
+    let db = &ctx.data().db;
+    match reference {
+        Some(r) => {
+            let g = find_group_ctx(db, &ids(ctx), r)
+                .await?
+                .ok_or_else(|| {
+                    anyhow!("No group you own found matching `{r}`. Create one with /macros group add.")
+                })?;
+            if g.owner.is_server {
+                can_add_to_guild(ctx)?;
+            }
+            Ok(g)
+        }
+        None => {
+            let owner =
+                get_or_create_owner(db, ctx.author().id.get() as i64, &ctx.author().name, false)
+                    .await?;
+            let group = db_interface::default_group(db, &owner).await?;
+            Ok(GroupWithOwner {
+                group,
+                owner,
+                owned: true,
+            })
+        }
+    }
+}
+
+/// Find a macro by exact name/alias within the acting user's owned groups.
+/// If multiple owned groups contain it, the group must be specified.
+async fn find_writable_macro(
+    ctx: &Context<'_>,
+    name: &str,
+    group_reference: Option<&str>,
+) -> Result<(Macro::Model, GroupWithOwner)> {
+    let db = &ctx.data().db;
+    let groups = match group_reference {
+        Some(r) => vec![resolve_group(ctx, Some(r)).await?],
+        None => owned_groups(db, &ids(ctx)).await?,
+    };
+
+    let mut matches = vec![];
+    for g in groups {
+        if let Some(m) = find_macro_in_group(db, g.group.id, name).await? {
+            matches.push((m, g));
+        }
+    }
+
+    match matches.len() {
+        0 => bail!(
+            "No macro `{name}` found in {}.",
+            if group_reference.is_some() { "that group" } else { "your groups" }
+        ),
+        1 => {
+            let (m, g) = matches.pop().unwrap();
+            if g.owner.is_server {
+                can_add_to_guild(ctx)?;
+            }
+            Ok((m, g))
+        }
+        _ => {
+            let where_ = matches
+                .iter()
+                .map(|(_, g)| format!("`{}`", group_value(g)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("`{name}` exists in multiple of your groups ({where_}) — pass the group explicitly.")
+        }
+    }
+}
+
+/// Add a macro.
 #[poise::command(slash_command, rename = "add")]
 pub async fn add_macro(
     ctx: Context<'_>,
@@ -100,149 +238,510 @@ pub async fn add_macro(
     #[description = "The macro group to add to"]
     #[autocomplete = "owned_groups_autocomplete"]
     group: Option<String>,
+    #[description = "Optional additional name for the macro"] alias: Option<String>,
 ) -> Result<()> {
-    // let owner_id = match context_type {
-    //     ContextType::User => ctx.author().id.get(),
-    //     ContextType::Guild => {
-    //         // check if in guild
-    //         can_add_to_guild(&ctx)?;
-    //
-    //         ctx.guild_id().ok_or(anyhow!("missing guild id"))?.get()
-    //     }
-    // };
+    let name = name.trim();
+    let contents = contents.trim();
+    if name.is_empty() || contents.is_empty() {
+        bail!("Macro name and contents can't be empty.");
+    }
+    if name.contains('/') {
+        bail!("Macro names can't contain `/`.");
+    }
 
-    // let am = db::entity::macro_model::ActiveModel {
-    //     owner: Set(owner_id as i64),
-    //     name: Set(name),
-    //     contents: Set(contents),
-    //     ..Default::default()
-    // }.insert(&ctx.data().db).await?;
+    let db = &ctx.data().db;
+    let g = resolve_group(&ctx, group.as_deref()).await?;
+    if db_interface::macro_name_taken(db, g.group.id, name).await? {
+        bail!("`{name}` already exists in `{}`.", group_value(&g));
+    }
 
-    ctx.say("Added macro!").await?;
+    let macro_ = Macro::ActiveModel {
+        group_id: Set(g.group.id),
+        creator_id: Set(ctx.author().id.get() as i64),
+        name: Set(name.to_owned()),
+        contents: Set(contents.to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
 
+    if let Some(alias) = alias.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        if alias.contains('/') {
+            bail!("Aliases can't contain `/`.");
+        }
+        if macro_name_taken(db, g.group.id, alias).await? {
+            bail!("`{alias}` is already taken in `{}`.", group_value(&g));
+        }
+        Alias::ActiveModel {
+            macro_id: Set(macro_.id),
+            name: Set(alias.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
+
+    ctx.reply(format!(
+        "Added macro `{name}` to `{}`.",
+        display_group(&g.group, &g.owner)
+    ))
+    .await?;
     Ok(())
 }
 
+/// Delete a macro.
+#[poise::command(slash_command, rename = "delete")]
+pub async fn delete_macro(
+    ctx: Context<'_>,
+    #[description = "The macro to delete"] name: String,
+    #[description = "The group it's in (if you have it in more than one)"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    group: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let (m, g) = find_writable_macro(&ctx, &name, group.as_deref()).await?;
+    Macro::Entity::delete_many()
+        .filter(Macro::Column::Id.eq(m.id))
+        .exec(db)
+        .await?;
+    ctx.reply(format!("Deleted `{}` from `{}`.", m.name, group_value(&g)))
+        .await?;
+    Ok(())
+}
+
+/// Edit a macro's contents and/or name.
+#[poise::command(slash_command, rename = "edit")]
+pub async fn edit_macro(
+    ctx: Context<'_>,
+    #[description = "The macro to edit"] name: String,
+    #[description = "New contents (text or media *link*)"] contents: Option<String>,
+    #[description = "New name"] new_name: Option<String>,
+    #[description = "The group it's in"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    group: Option<String>,
+) -> Result<()> {
+    if contents.is_none() && new_name.is_none() {
+        bail!("Give at least one of contents or new_name.");
+    }
+    let db = &ctx.data().db;
+    let (m, g) = find_writable_macro(&ctx, &name, group.as_deref()).await?;
+
+    let mut am = m.clone().into_active_model();
+    if let Some(n) = new_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if n.contains('/') {
+            bail!("Macro names can't contain `/`.");
+        }
+        if macro_name_taken(db, g.group.id, n).await? {
+            bail!("`{n}` is already taken in `{}`.", group_value(&g));
+        }
+        am.name = Set(n.to_owned());
+    }
+    if let Some(c) = contents.as_deref().map(str::trim) {
+        if c.is_empty() {
+            bail!("New contents can't be empty (use /macros delete instead).");
+        }
+        am.contents = Set(c.to_owned());
+    }
+    am.update(db).await?;
+
+    ctx.reply(format!("Edited `{}` in `{}`.", m.name, group_value(&g)))
+        .await?;
+    Ok(())
+}
+
+/// Add an alias to a macro.
+#[poise::command(slash_command, rename = "alias")]
+pub async fn alias_macro(
+    ctx: Context<'_>,
+    #[description = "The macro to alias (name or existing alias)"] name: String,
+    #[description = "The new alias"] alias: String,
+    #[description = "The group it's in"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    group: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let (m, g) = find_writable_macro(&ctx, &name, group.as_deref()).await?;
+    let alias = alias.trim();
+    if alias.is_empty() || alias.contains('/') {
+        bail!("Aliases must be non-empty and can't contain `/`.");
+    }
+    if macro_name_taken(db, g.group.id, alias).await? {
+        bail!("`{alias}` is already taken in `{}`.", group_value(&g));
+    }
+    Alias::ActiveModel {
+        macro_id: Set(m.id),
+        name: Set(alias.to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    ctx.reply(format!("Added alias `{alias}` to `{}`.", m.name))
+        .await?;
+    Ok(())
+}
+
+/// Remove an alias from a macro.
+#[poise::command(slash_command, rename = "unalias")]
+pub async fn unalias_macro(
+    ctx: Context<'_>,
+    #[description = "The macro to unalias (name or existing alias)"] name: String,
+    #[description = "The alias to remove"] alias: String,
+    #[description = "The group it's in"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    group: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let (m, _g) = find_writable_macro(&ctx, &name, group.as_deref()).await?;
+    let want = alias.trim().to_lowercase();
+    let aliases = Alias::Entity::find()
+        .filter(Alias::Column::MacroId.eq(m.id))
+        .all(db)
+        .await?;
+    let found = aliases
+        .iter()
+        .find(|a| a.name.to_lowercase() == want)
+        .ok_or_else(|| anyhow!("`{name}` has no alias `{alias}`."))?;
+    Alias::Entity::delete_many()
+        .filter(Alias::Column::Id.eq(found.id))
+        .exec(db)
+        .await?;
+    ctx.reply(format!("Removed alias `{alias}` from `{}`.", m.name))
+        .await?;
+    Ok(())
+}
+
+/// List your macros, or every macro in one group.
+#[poise::command(slash_command, rename = "list")]
+pub async fn list_macros(
+    ctx: Context<'_>,
+    #[description = "Group to list; omit for an overview of all your groups"]
+    #[autocomplete = "accessible_groups_autocomplete"]
+    group: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let ids = ids(&ctx);
+    let out = match group.as_deref() {
+        Some(r) => {
+            let g = find_accessible_group(db, &ids, r)
+                .await?
+                .ok_or_else(|| anyhow!("No accessible group found matching `{r}`."))?;
+            let macros = macros_in_group(db, g.group.id).await?;
+            if macros.is_empty() {
+                bail!("`{}` is empty.", group_value(&g));
+            }
+            let mut s = format!(
+                "**{}** — {} macro(s):\n",
+                display_group(&g.group, &g.owner),
+                macros.len()
+            );
+            for (m, aliases) in macros.into_iter().take(100) {
+                let al = if aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " _(also: {})_",
+                        aliases
+                            .iter()
+                            .map(|a| format!("`{}`", a.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                s.push_str(&format!("• `{}`{al}\n", m.name));
+            }
+            s
+        }
+        None => {
+            let groups = accessible_groups(db, &ids).await?;
+            if groups.is_empty() {
+                bail!("You have no macros yet! Create one with `/macros add`.");
+            }
+            let mut s = String::new();
+            for g in groups {
+                let count = Macro::Entity::find()
+                    .filter(Macro::Column::GroupId.eq(g.group.id))
+                    .count(db)
+                    .await?;
+                s.push_str(&format!(
+                    "• `{}` — {} macro(s){}\n",
+                    group_value(&g),
+                    count,
+                    if g.owned { "" } else { " (subscribed)" }
+                ));
+            }
+            s
+        }
+    };
+    ctx.reply(ellipsize(out, 4000)).await?;
+    Ok(())
+}
+
+/// Create a new macro group.
 #[poise::command(slash_command, rename = "add")]
-pub async fn add_group(ctx: Context<'_>, context_type: ContextType, name: String) -> Result<()> {
-    let owner_id = match context_type {
-        ContextType::User => ctx.author().id.get(),
+pub async fn add_group(
+    ctx: Context<'_>,
+    #[description = "Name of the group"] name: String,
+    #[description = "Create the group for yourself or for this server"] context: Option<ContextType>,
+) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("Group names can't be empty (that's what your default group is for).");
+    }
+    if name.contains('/') {
+        bail!("Group names can't contain `/`.");
+    }
+
+    let db = &ctx.data().db;
+    let (owner_id, is_server, owner_name) = match context.unwrap_or_default() {
+        ContextType::User => (
+            ctx.author().id.get() as i64,
+            false,
+            ctx.author().name.clone(),
+        ),
         ContextType::Guild => {
             can_add_to_guild(&ctx)?;
-
-            ctx.guild_id().ok_or(anyhow!("missing guild id"))?.get()
+            (
+                ctx.guild_id().ok_or(anyhow!("not in a guild"))?.get() as i64,
+                true,
+                ctx.guild()
+                    .ok_or(anyhow!("not in a guild"))?
+                    .name
+                    .clone(),
+            )
         }
     };
 
-    // let am = db::entity::macro_model::ActiveModel {
-    //     owner: Set(owner_id as i64),
-    //     name: Set(name),
-    //     contents: Set(contents),
-    //     ..Default::default()
-    // }.insert(&ctx.data().db).await?;
-
-    dbg!(ctx.author().display_name());
-    dbg!(&owner_id);
-
-    let owner = match context_type {
-        ContextType::User => Owner::ActiveModel {
-            name: Set(ctx.author().name.to_owned()), // TODO does not update name on every insert?
-            is_server: Set(false),
-            id: Set(owner_id as i64),
-            ..Default::default()
-        },
-        ContextType::Guild => Owner::ActiveModel {
-            name: Set(ctx.guild().unwrap().name.to_owned()), // TODO does not update name on every insert?
-            is_server: Set(true),
-            id: Set(owner_id as i64),
-            ..Default::default()
-        },
-    };
-
-    let nowner = Owner::Entity::insert(owner)
-        .on_conflict(
-            // on conflict do update
-            sea_query::OnConflict::column(Owner::Column::Id)
-                .update_column(Owner::Column::Id)
-                .to_owned(),
-        )
-        .exec_with_returning(&ctx.data().db)
-        .await?;
-
-    MacroGroup::ActiveModel::builder()
-        .set_owner_id(nowner.id)
-        .set_owner(nowner.into_active_model())
-        .set_name(name.clone())
-        .set_is_subscribable(true)
-        .save(&ctx.data().db)
-        .await?;
-
-    ctx.say(format!(
-        "Added macro group `{name}` to {}!",
-        match context_type {
-            ContextType::User => "user",
-            ContextType::Guild => "guild",
-        }
-    ))
+    let owner = get_or_create_owner(db, owner_id, &owner_name, is_server).await?;
+    if MacroGroup::Entity::find()
+        .filter(MacroGroup::Column::OwnerId.eq(owner.id))
+        .filter(MacroGroup::Column::Name.eq(name))
+        .one(db)
+        .await?
+        .is_some()
+    {
+        bail!("You already have a group named `{name}`.");
+    }
+    MacroGroup::ActiveModel {
+        owner_id: Set(owner.id),
+        name: Set(name.to_owned()),
+        is_subscribable: Set(true),
+        ..Default::default()
+    }
+    .insert(db)
     .await?;
 
+    ctx.reply(format!("Added macro group `{name}` to `{owner_name}`!"))
+        .await?;
     Ok(())
+}
+
+/// Delete a macro group and all of its macros.
+#[poise::command(slash_command, rename = "delete")]
+pub async fn delete_group(
+    ctx: Context<'_>,
+    #[description = "Group to delete (name or owner/name)"] name: String,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let g = find_group_ctx(db, &ids(&ctx), &name)
+        .await?
+        .ok_or_else(|| anyhow!("No group you own found matching `{name}`."))?;
+    if g.owner.is_server {
+        can_add_to_guild(&ctx)?;
+    }
+    let count = Macro::Entity::find()
+        .filter(Macro::Column::GroupId.eq(g.group.id))
+        .count(db)
+        .await?;
+    MacroGroup::Entity::delete_many()
+        .filter(MacroGroup::Column::Id.eq(g.group.id))
+        .exec(db)
+        .await?;
+    ctx.reply(format!(
+        "Deleted `{}` ({} macro(s) removed).",
+        group_value(&g),
+        count
+    ))
+    .await?;
+    Ok(())
+}
+
+/// List all groups you own or are subscribed to.
+#[poise::command(slash_command, rename = "list")]
+pub async fn list_groups(ctx: Context<'_>) -> Result<()> {
+    let groups = accessible_groups(&ctx.data().db, &ids(&ctx)).await?;
+    if groups.is_empty() {
+        bail!("No groups yet! Create one with `/macros group add`.");
+    }
+    let mut s = String::new();
+    for g in groups {
+        s.push_str(&format!(
+            "• `{}`{}\n",
+            group_value(&g),
+            if g.owned { " (yours)" } else { " (subscribed)" }
+        ));
+    }
+    ctx.reply(ellipsize(s, 4000)).await?;
+    Ok(())
+}
+
+/// Subscribe to a macro group so its macros become callable by you (or this server).
+#[poise::command(slash_command, rename = "subscribe")]
+pub async fn subscribe_macro(
+    ctx: Context<'_>,
+    #[description = "Group to subscribe to (owner/group)"]
+    #[autocomplete = "subscribable_groups_autocomplete"]
+    group: String,
+    #[description = "Subscribe as yourself or for this server"] context: Option<ContextType>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let (subscriber_id, is_server, subscriber_name) = match context.unwrap_or_default() {
+        ContextType::User => (
+            ctx.author().id.get() as i64,
+            false,
+            ctx.author().name.clone(),
+        ),
+        ContextType::Guild => {
+            can_add_to_guild(&ctx)?;
+            (
+                ctx.guild_id().ok_or(anyhow!("not in a guild"))?.get() as i64,
+                true,
+                ctx.guild()
+                    .ok_or(anyhow!("not in a guild"))?
+                    .name
+                    .clone(),
+            )
+        }
+    };
+
+    let g = find_subscribable(db, &group)
+        .await?
+        .ok_or_else(|| anyhow!("No subscribable group found matching `{group}`. Use `owner/group`."))?;
+    let subscriber = get_or_create_owner(db, subscriber_id, &subscriber_name, is_server).await?;
+    if g.owner.id == subscriber.id {
+        bail!("You already own that group.");
+    }
+    if subscribe(db, subscriber.id, g.group.id).await? {
+        ctx.reply(format!(
+            "Subscribed {} to `{}`.",
+            if is_server { "this server" } else { "you" },
+            display_group(&g.group, &g.owner)
+        ))
+        .await?;
+    } else {
+        ctx.reply(format!(
+            "Already subscribed to `{}`.",
+            display_group(&g.group, &g.owner)
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Unsubscribe from a macro group.
+#[poise::command(slash_command, rename = "unsubscribe")]
+pub async fn unsubscribe_macro(
+    ctx: Context<'_>,
+    #[description = "Group to unsubscribe from (owner/group)"]
+    #[autocomplete = "subscribable_groups_autocomplete"]
+    group: String,
+    #[description = "Unsubscribe as yourself or for this server"] context: Option<ContextType>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let (subscriber_id, is_server, subscriber_name) = match context.unwrap_or_default() {
+        ContextType::User => (
+            ctx.author().id.get() as i64,
+            false,
+            ctx.author().name.clone(),
+        ),
+        ContextType::Guild => {
+            can_add_to_guild(&ctx)?;
+            (
+                ctx.guild_id().ok_or(anyhow!("not in a guild"))?.get() as i64,
+                true,
+                ctx.guild()
+                    .ok_or(anyhow!("not in a guild"))?
+                    .name
+                    .clone(),
+            )
+        }
+    };
+
+    let g = find_subscribable(db, &group)
+        .await?
+        .ok_or_else(|| anyhow!("No subscribable group found matching `{group}`."))?;
+    let subscriber = get_or_create_owner(db, subscriber_id, &subscriber_name, is_server).await?;
+    if unsubscribe(db, subscriber.id, g.group.id).await? {
+        ctx.reply(format!("Unsubscribed from `{}`.", display_group(&g.group, &g.owner)))
+            .await?;
+    } else {
+        ctx.reply(format!(
+            "Weren't subscribed to `{}`.",
+            display_group(&g.group, &g.owner)
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+// --- autocompletes --------------------------------------------------------
+
+pub async fn macro_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
+    let ids = ids(&ctx);
+    let Ok(matches) = search_macros(&ctx.data().db, &ids, partial, 25).await else {
+        return vec![];
+    };
+    matches.iter().map(macro_value).collect()
 }
 
 pub async fn owned_groups_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
-    let mut out = vec!();
-    if let Ok(grps) = get_owned_groups(
-        &ctx.data().db,
-        ctx.author().id.get(),
-        if can_add_to_guild(&ctx).is_ok() {
-            ctx.guild_id().map(|g| g.get())
-        } else {
-            None
-        },
-    ).await {
-        for (owner, groups) in grps {
-            for group in groups {
-                out.push(format!("{}/{}", owner.name, group.name))
-            }
-        }
-    }
-
-    out
+    let ids = ids(&ctx);
+    let Ok(groups) = owned_groups(&ctx.data().db, &ids).await else {
+        return vec![];
+    };
+    filter_values(groups.iter().map(group_value), partial)
 }
 
-/*match ctx.guild().map(|g| g.clone()) {
-Some(guild) => {
-    let author_perms = guild.user_permissions_in(
-        &(ctx
-            .guild_channel()
-            .await
-            .ok_or(anyhow!("Failed to get guild channel"))?),
-        ctx.author_member().await.ok_or(anyhow!("Failed to get author member"))?.to_mut(),
-    );
-    if !author_perms.manage_guild() {
-        bail!("You need the Manage Server permission to create guild macros.");
-    }
-    guild.id.get()
-}
-None => {
-    bail!("This command must be used in a guild to create guild macros.");
-}*/
-#[poise::command(slash_command)]
-pub async fn delete(ctx: Context<'_>) -> Result<()> {
-    bail!("Dummy parent command shouldn't ever be called directly.")
+pub async fn accessible_groups_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
+    let ids = ids(&ctx);
+    let Ok(groups) = accessible_groups(&ctx.data().db, &ids).await else {
+        return vec![];
+    };
+    filter_values(groups.iter().map(group_value), partial)
 }
 
-#[poise::command(slash_command)]
-pub async fn edit(ctx: Context<'_>) -> Result<()> {
-    bail!("Dummy parent command shouldn't ever be called directly.")
+pub async fn subscribable_groups_autocomplete(
+    ctx: Context<'_>,
+    partial: &str,
+) -> Vec<String> {
+    let ids = ids(&ctx);
+    let Ok(groups) = all_subscribable_groups(&ctx.data().db).await else {
+        return vec![];
+    };
+    filter_values(
+        groups
+            .iter()
+            .filter(|g| !ids.contains(&g.owner.id))
+            .map(group_value),
+        partial,
+    )
 }
 
+fn filter_values<I: Iterator<Item = String>>(values: I, partial: &str) -> Vec<String> {
+    let partial = partial.to_lowercase();
+    values
+        .filter(|v| v.to_lowercase().contains(&partial))
+        .take(25)
+        .collect()
+}
+
+/// Re-register all slash commands with Discord.
 #[poise::command(slash_command, owners_only)]
 pub async fn register(ctx: Context<'_>) -> Result<()> {
     let reg = crate::common::sync_commands(
-        (&ctx).as_ref(),
+        ctx.as_ref(),
         ctx.framework().options.commands.as_slice(),
         true,
+        ctx.data().guild_id,
     )
     .await?;
     ctx.say(format!("{} commands registered!", reg.len()))
