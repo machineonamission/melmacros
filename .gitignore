@@ -1,4 +1,6 @@
 /target
 config.toml
 *.sqlite
+*.db
+.backups/
 .idea
