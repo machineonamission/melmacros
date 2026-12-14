@@ -19,7 +19,19 @@ pub async fn sync_commands(
     force: bool,
     guild_id: Option<u64>,
 ) -> anyhow::Result<Vec<serenity::all::Command>> {
-    let create_commands = poise::builtins::create_application_commands(cmd_list);
+    let create_commands: Vec<serenity::all::CreateCommand> =
+        poise::builtins::create_application_commands(cmd_list)
+            .into_iter()
+            // poise 0.6.1 predates app-installations; make every command usable
+            // both guild-installed and user-installed (the app itself is marked
+            // installable via PATCH /applications/@me, see README).
+            .map(|cmd| {
+                cmd.integration_types(vec![
+                    serenity::all::InstallationContext::Guild,
+                    serenity::all::InstallationContext::User,
+                ])
+            })
+            .collect();
 
     match guild_id {
         Some(gid) => {
