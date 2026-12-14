@@ -201,7 +201,17 @@ async fn download_video(url: &str) -> Option<Vec<u8>> {
     if !VIDEO_EXTS.iter().any(|ext| path.ends_with(&format!(".{ext}"))) {
         return None;
     }
-    let resp = reqwest::get(url).await.ok()?;
+    let resp = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+    // Discord 404s on dead CDN links return a tiny text/plain error body;
+    // don't re-host that as a "video".
+    if !resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("video/"))
+    {
+        return None;
+    }
     if resp.content_length().is_some_and(|len| len > MAX) {
         return None;
     }
