@@ -97,12 +97,15 @@ pub async fn r#macro(
         .or_else(|| ctx.author().avatar_url())
         .unwrap_or_else(|| ctx.author().default_avatar_url());
 
-    // Discord only auto-embeds bare URLs in message content when the message
-    // has NO embeds. Images go into the embed itself (`.image()` renders them
-    // big), but videos and other link previews only play as a *native* preview
-    // when the URL rides alone — for those, the attribution follows as a small
-    // second message. Anything else (text, mixed links) can't auto-embed
-    // anyway, so it rides as plain content with the attribution embed.
+    // Discord renders media in exactly three ways, and never puts an
+    // arbitrary video inside an embed (`video` is a server-set embed field):
+    //   1. embed `.image(url)`     — big image, attribution rides in the SAME embed.
+    //   2. file *attachment*       — native video/GIF player; attachments
+    //      coexist with embeds (only image *attachments* suppress an embed
+    //      image, and we set none), so attribution shares the message.
+    //   3. bare URL in content     — native preview, but a text line can ride
+    //      along with it, which keeps even the fallback in ONE message.
+    // Every path below is a single message: no double pings, ever.
     let contents = top.macro_.contents.trim().to_owned();
     let attribution_embed = CreateEmbed::default()
         .description(format!("**{display}** · by **{creator}**"))
@@ -128,9 +131,10 @@ pub async fn r#macro(
             .as_ref()
             .and_then(|a| a.content_type.clone())
             .or_else(|| guess_content_type(url));
-        let is_image = content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"));
+        let is_gif = content_type.as_deref() == Some("image/gif");
+        let is_image = !is_gif && content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"));
         let is_video = content_type.as_deref().is_some_and(|ct| ct.starts_with("video/"));
-        let small_enough = live.as_ref().is_none_or(|a| u64::from(a.size) <= MAX_VIDEO_BYTES);
+        let small_enough = live.as_ref().is_none_or(|a| u64::from(a.size) <= MAX_MEDIA_BYTES);
 
         if is_image {
             let embed = CreateEmbed::default()
@@ -144,13 +148,14 @@ pub async fn r#macro(
                     .embed(embed),
             )
             .await?;
-        } else if is_video && small_enough {
-            // Discord never renders arbitrary video URLs inside embeds, but an
-            // *attachment* plays alongside embeds just fine — so re-host the
-            // clip in one message with the attribution embed.
+        } else if (is_video || is_gif) && small_enough {
+            // GIFs render *static* inside embed images, and videos can't go
+            // in embeds at all — but an attachment gets the native player and
+            // coexists with the attribution embed in one message. Re-host the
+            // bytes ourselves when they fit Discord's upload cap.
             let bytes = match &live {
                 Some(a) => a.download().await.ok(),
-                None => download_video(&media_url).await,
+                None => download_media(&media_url).await,
             };
             if let Some(bytes) = bytes {
                 let filename = live
@@ -166,13 +171,15 @@ pub async fn r#macro(
                 )
                 .await?;
             } else {
-                send_url_with_attribution(ctx, &media_url, attribution_embed).await?;
+                send_url_fallback(ctx, &media_url, &display, &creator).await?;
             }
         } else {
-            // No preview we can co-attach (too big, not a video file, download
-            // failed): the URL alone gets Discord's native preview, and the
-            // attribution must ride in a separate message.
-            send_url_with_attribution(ctx, &media_url, attribution_embed).await?;
+            // No preview we can attach (too big, not a video/gif, download
+            // failed): the URL rides in content for Discord's native preview
+            // and the attribution rides along as a small text line — still a
+            // single message, since preview suppression is caused by *embeds*,
+            // not by text.
+            send_url_fallback(ctx, &media_url, &display, &creator).await?;
         }
     } else {
         ctx.send(
@@ -199,7 +206,7 @@ fn single_url(contents: &str) -> Option<&str> {
 }
 
 /// Re-host size cap for videos: stay under Discord's 25MB bot upload limit.
-const MAX_VIDEO_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 
 /// If `url` is a Discord CDN attachment link
 /// (`cdn.discordapp.com/attachments/{channel}/{message}/{filename}`), resolve
@@ -263,33 +270,32 @@ fn guess_content_type(url: &str) -> Option<String> {
         .map(|(_, ct)| (*ct).to_owned())
 }
 
-/// Post the URL as a bare link (Discord renders the native preview) and the
-/// attribution as a follow-up message, since any embed on the same message
-/// suppresses link previews.
-async fn send_url_with_attribution<'a>(
+/// Post the URL as a bare link (Discord renders the native preview) with the
+/// attribution as a small text line in the SAME message — text doesn't
+/// suppress link previews, only embeds do, so this stays single-message.
+async fn send_url_fallback<'a>(
     ctx: Context<'a>,
     url: &str,
-    attribution: CreateEmbed,
+    display: &str,
+    creator: &str,
 ) -> Result<()> {
     ctx.send(
         poise::CreateReply::default()
-            .content(url)
+            .content(format!(
+                "{url}\n-# **{display}** · by **{creator}** · invoked by <@{}>",
+                ctx.author().id.get()
+            ))
             .allowed_mentions(CreateAllowedMentions::default()),
-    )
-    .await?;
-    ctx.send(
-        poise::CreateReply::default()
-            .allowed_mentions(CreateAllowedMentions::default())
-            .embed(attribution),
     )
     .await?;
     Ok(())
 }
 
-/// Download a linked video file so it can be *attached* (attachments coexist
-/// with embeds, link previews don't). `None` if it isn't a video-ish URL, is
-/// too big, or the download fails — callers fall back to posting the URL.
-async fn download_video(url: &str) -> Option<Vec<u8>> {
+/// Download a linked video or GIF so it can be *attached* (attachments
+/// coexist with embeds, link previews don't). `None` if the response isn't a
+/// video/gif, is too big, or the download fails — callers fall back to
+/// posting the URL.
+async fn download_media(url: &str) -> Option<Vec<u8>> {
     let resp = reqwest::get(url).await.ok()?.error_for_status().ok()?;
     // Dead links (e.g. 404'd Discord CDN attachments) return a tiny text body;
     // don't re-host that as a "video".
@@ -297,15 +303,15 @@ async fn download_video(url: &str) -> Option<Vec<u8>> {
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("video/"))
+        .is_some_and(|ct| ct.starts_with("video/") || ct == "image/gif")
     {
         return None;
     }
-    if resp.content_length().is_some_and(|len| len > MAX_VIDEO_BYTES) {
+    if resp.content_length().is_some_and(|len| len > MAX_MEDIA_BYTES) {
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() as u64 > MAX_VIDEO_BYTES {
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
         return None;
     }
     Some(bytes.to_vec())
