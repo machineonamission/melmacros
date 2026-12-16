@@ -10,7 +10,9 @@ use crate::db::entity::prelude::*;
 use anyhow::Result;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
+};
 use std::collections::{HashMap, HashSet};
 use strsim::normalized_levenshtein;
 
@@ -288,6 +290,77 @@ pub async fn unsubscribe(
         .exec(db)
         .await?;
     Ok(res.rows_affected > 0)
+}
+
+/// Whether a group with this name already exists in an owner's namespace.
+pub async fn group_name_taken(
+    db: &DatabaseConnection,
+    owner_id: i64,
+    name: &str,
+) -> Result<bool> {
+    Ok(MacroGroup::Entity::find()
+        .filter(MacroGroup::Column::OwnerId.eq(owner_id))
+        .filter(MacroGroup::Column::Name.eq(name))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// Reparent a group to a different owner. Macros, aliases and subscriptions
+/// come along untouched — only the group's owner changes.
+pub async fn move_group(
+    db: &DatabaseConnection,
+    group_id: i64,
+    new_owner_id: i64,
+) -> Result<MacroGroup::Model> {
+    let g = MacroGroup::Entity::find_by_id(group_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("group {group_id} vanished mid-move"))?;
+    let mut am = g.into_active_model();
+    am.owner_id = Set(new_owner_id);
+    Ok(am.update(db).await?)
+}
+
+/// Deep-copy a group and all of its macros (and their aliases) into a new
+/// group owned by `dest_owner_id`. `copier_id` is credited as creator of the
+/// copies, mirroring how `/macros move copy` attributes copied macros.
+pub async fn copy_group(
+    db: &DatabaseConnection,
+    src: &MacroGroup::Model,
+    dest_owner_id: i64,
+    new_name: &str,
+    copier_id: i64,
+) -> Result<MacroGroup::Model> {
+    let dest = MacroGroup::ActiveModel {
+        owner_id: Set(dest_owner_id),
+        name: Set(new_name.to_owned()),
+        is_subscribable: Set(src.is_subscribable),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    for (m, aliases) in macros_in_group(db, src.id).await? {
+        let copy = Macro::ActiveModel {
+            group_id: Set(dest.id),
+            creator_id: Set(copier_id),
+            name: Set(m.name),
+            contents: Set(m.contents),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+        for alias in aliases {
+            Alias::ActiveModel {
+                macro_id: Set(copy.id),
+                name: Set(alias.name),
+                ..Default::default()
+            }
+            .insert(db)
+            .await?;
+        }
+    }
+    Ok(dest)
 }
 
 /// A single macro, fully joined with its group/owner/creator/aliases, plus the
@@ -609,9 +682,9 @@ mod tests {
     use crate::db::init_db;
     use sea_orm::{ActiveModelTrait, Set};
 
-    async fn fresh_db() -> DatabaseConnection {
+    async fn fresh_db(tag: &str) -> DatabaseConnection {
         let path = std::env::temp_dir().join(format!(
-            "melmacros-test-{}.db",
+            "melmacros-test-{}-{tag}.db",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
@@ -637,8 +710,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_move_and_copy() {
+        let db = fresh_db("group_move").await;
+        let alice: i64 = 111;
+        let bob: i64 = 222;
+        get_or_create_owner(&db, alice, "alice", false).await.unwrap();
+        get_or_create_owner(&db, bob, "bob", false).await.unwrap();
+
+        // Build a named group with one macro + an alias.
+        let g = MacroGroup::ActiveModel {
+            owner_id: Set(alice),
+            name: Set("memes".to_owned()),
+            is_subscribable: Set(true),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        add_macro(&db, g.id, alice, "hello", "hi").await;
+        let m = find_macro_in_group(&db, g.id, "hello").await.unwrap().unwrap();
+        Alias::ActiveModel {
+            macro_id: Set(m.id),
+            name: Set("hey".to_owned()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // copy it into bob's space
+        let copy = copy_group(&db, &g, bob, "memes", alice).await.unwrap();
+        assert_eq!(copy.owner_id, bob);
+        let copied = macros_in_group(&db, copy.id).await.unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].0.name, "hello");
+        assert_eq!(copied[0].0.creator_id, alice);
+        assert_eq!(copied[0].1.len(), 1);
+        assert_eq!(copied[0].1[0].name, "hey");
+        // the source is untouched
+        assert!(find_macro_in_group(&db, g.id, "hello").await.unwrap().is_some());
+        // name collisions within an owner's namespace are detected
+        assert!(group_name_taken(&db, bob, "memes").await.unwrap());
+        assert!(!group_name_taken(&db, bob, "other").await.unwrap());
+
+        // reparent the copy from bob back to alice (the command checks for a
+        // name collision first; here bob's "memes" moves onto free ground…
+        // it does collide with alice's "memes", which is exactly what the
+        // command bails on — so move under bob's *other* copy instead)
+        let g2 = MacroGroup::ActiveModel {
+            owner_id: Set(bob),
+            name: Set("stuff".to_owned()),
+            is_subscribable: Set(false),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let moved = move_group(&db, g2.id, alice).await.unwrap();
+        assert_eq!(moved.owner_id, alice);
+        assert_eq!(moved.name, "stuff");
+        assert!(!moved.is_subscribable);
+    }
+
+    #[tokio::test]
     async fn full_round_trip() {
-        let db = fresh_db().await;
+        let db = fresh_db("round_trip").await;
         let alice: i64 = 111;
         let bob: i64 = 222;
         let guild: i64 = 333;

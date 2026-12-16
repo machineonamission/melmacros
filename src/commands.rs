@@ -341,7 +341,7 @@ pub async fn macros(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
 
-#[poise::command(slash_command, subcommands("add_group", "delete_group", "list_groups", "subscribe_macro", "unsubscribe_macro"))]
+#[poise::command(slash_command, subcommands("add_group", "delete_group", "move_group", "copy_group", "list_groups", "subscribe_macro", "unsubscribe_macro"))]
 pub async fn group(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
@@ -903,6 +903,132 @@ pub async fn list_groups(ctx: Context<'_>) -> Result<()> {
     }
     ctx.reply(ellipsize(s, 4000)).await?;
     Ok(())
+}
+
+/// Move a whole group between you and this server. Macros come with it.
+#[poise::command(slash_command, rename = "move")]
+pub async fn move_group(
+    ctx: Context<'_>,
+    #[description = "Group to move (name or owner/name)"]
+    #[autocomplete = "owned_groups_autocomplete"]
+    group: String,
+    #[description = "Who owns it afterwards: you or this server"] to: Option<ContextType>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let g = find_group_ctx(db, &ids(&ctx), &group)
+        .await?
+        .ok_or_else(|| anyhow!("No group you own found matching `{group}`."))?;
+    if g.group.name.is_empty() {
+        bail!("The default group can't be moved — it belongs to its owner by definition.");
+    }
+
+    let to = to.unwrap_or_default();
+    let dest_is_server = matches!(to, ContextType::Guild);
+    // Either direction touches the server's macro space (moving a server group
+    // out is just as destructive as pushing one in), so require Manage Server
+    // whenever a server is on either side of the move.
+    if g.owner.is_server || dest_is_server {
+        can_add_to_guild(&ctx)?;
+    }
+
+    let (dest_owner_id, dest_is_server, dest_name) = owner_from_context(&ctx, to).await?;
+    if g.owner.id == dest_owner_id {
+        bail!(
+            "`{}` is already owned by {}.",
+            group_value(&g),
+            if dest_is_server { "this server" } else { "you" }
+        );
+    }
+    if db_interface::group_name_taken(db, dest_owner_id, &g.group.name).await? {
+        bail!(
+            "{} already has a group named `{}` — rename it first, or use `/macros group copy`.",
+            if dest_is_server { "This server" } else { "You" },
+            g.group.name
+        );
+    }
+
+    let src_label = display_group(&g.group, &g.owner);
+    let dest = get_or_create_owner(db, dest_owner_id, &dest_name, dest_is_server).await?;
+    let moved = db_interface::move_group(db, g.group.id, dest.id).await?;
+    ctx.reply(format!(
+        "Moved `{src_label}` to `{}`.",
+        display_group(&moved, &dest)
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Copy a whole group (macros and aliases too) into you or this server.
+#[poise::command(slash_command, rename = "copy")]
+pub async fn copy_group(
+    ctx: Context<'_>,
+    #[description = "Group to copy (name or owner/name)"]
+    #[autocomplete = "accessible_groups_autocomplete"]
+    group: String,
+    #[description = "Where to copy it: into your space or this server's"] to: Option<ContextType>,
+    #[description = "Name for the copy (defaults to the original name)"] new_name: Option<String>,
+) -> Result<()> {
+    let db = &ctx.data().db;
+    let g = find_accessible_group(db, &ids(&ctx), &group)
+        .await?
+        .ok_or_else(|| anyhow!("No accessible group found matching `{group}`."))?;
+
+    let to = to.unwrap_or_default();
+    let dest_is_server = matches!(to, ContextType::Guild);
+    if dest_is_server {
+        can_add_to_guild(&ctx)?;
+    }
+
+    let name = new_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&g.group.name);
+    if name.is_empty() {
+        bail!("Give a name for the copy (the source is your default group).");
+    }
+    if name.contains('/') {
+        bail!("Group names can't contain `/`.");
+    }
+
+    let (dest_owner_id, dest_is_server, dest_name) = owner_from_context(&ctx, to).await?;
+    if db_interface::group_name_taken(db, dest_owner_id, name).await? {
+        bail!("{} already has a group named `{name}`.", if dest_is_server { "This server" } else { "You" });
+    }
+
+    let dest = get_or_create_owner(db, dest_owner_id, &dest_name, dest_is_server).await?;
+    let copied = db_interface::copy_group(db, &g.group, dest.id, name, ctx.author().id.get() as i64).await?;
+    let count = Macro::Entity::find()
+        .filter(Macro::Column::GroupId.eq(copied.id))
+        .count(db)
+        .await?;
+    ctx.reply(format!(
+        "Copied `{}` into `{}` ({} macro(s)).",
+        group_value(&g),
+        display_group(&copied, &dest),
+        count
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Resolve a ContextType choice to (owner id, is_server, display name),
+/// validating the guild case against the interaction.
+async fn owner_from_context(
+    ctx: &Context<'_>,
+    to: ContextType,
+) -> Result<(i64, bool, String)> {
+    match to {
+        ContextType::User => Ok((ctx.author().id.get() as i64, false, ctx.author().name.clone())),
+        ContextType::Guild => Ok((
+            ctx.guild_id().ok_or(anyhow!("not in a guild"))?.get() as i64,
+            true,
+            ctx.guild()
+                .ok_or(anyhow!("not in a guild"))?
+                .name
+                .clone(),
+        )),
+    }
 }
 
 /// Subscribe to a macro group so its macros become callable by you (or this server).
