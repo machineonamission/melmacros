@@ -1600,6 +1600,7 @@ dependencies = [
  "reqwest",
  "sea-orm",
  "serde",
+ "serde_json",
  "serenity",
  "strsim",
  "tokio",

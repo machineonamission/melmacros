@@ -676,6 +676,121 @@ pub fn macro_display(m: &MacroMatch, all: &[MacroMatch]) -> String {
 
 // --- tests --------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Dynamic (per-macro) Discord slash commands
+// ---------------------------------------------------------------------------
+
+/// Insert a macro and return it (used by the context-menu "Save as macro" flow;
+/// the slash command path in `commands.rs` builds its own with alias support).
+pub async fn add_macro(
+    db: &DatabaseConnection,
+    group_id: i64,
+    creator: i64,
+    name: &str,
+    contents: &str,
+) -> Result<Macro::Model> {
+    Ok(Macro::ActiveModel {
+        group_id: Set(group_id),
+        creator_id: Set(creator),
+        name: Set(name.to_owned()),
+        contents: Set(contents.to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?)
+}
+
+/// All macro groups accessible to the user (owned + subscribed).
+pub async fn macro_accessible(
+    db: &DatabaseConnection,
+    ids: &[i64],
+    macro_id: i64,
+) -> Result<bool> {
+    let macro_ = Macro::Entity::find_by_id(macro_id).one(db).await?;
+    let Some(macro_) = macro_ else { return Ok(false) };
+    let accessible = accessible_groups(db, ids).await?;
+    Ok(accessible.iter().any(|g| g.group.id == macro_.group_id))
+}
+
+/// A macro with its group and both owners (group owner, macro creator).
+pub async fn macro_with_group_and_owner(
+    db: &DatabaseConnection,
+    macro_id: i64,
+) -> Result<Option<(Macro::Model, MacroGroup::Model, Option<Owner::Model>, Option<Owner::Model>)>>
+{
+    let macro_ = Macro::Entity::find_by_id(macro_id).one(db).await?;
+    let Some(macro_) = macro_ else { return Ok(None) };
+    // Plain find_by_id hops (sea-orm 2.0 rc has no model.find_related here).
+    let group = MacroGroup::Entity::find_by_id(macro_.group_id).one(db).await?;
+    let Some(group) = group else { return Ok(None) };
+    let owner = Owner::Entity::find_by_id(group.owner_id).one(db).await?;
+    let creator = Owner::Entity::find_by_id(macro_.creator_id).one(db).await?;
+    Ok(Some((macro_, group, owner, creator)))
+}
+
+pub async fn find_dynamic_command(
+    db: &DatabaseConnection,
+    command_id: i64,
+) -> Result<Option<DiscordCommand::Model>> {
+    Ok(DiscordCommand::Entity::find()
+        .filter(DiscordCommand::Column::CommandId.eq(command_id))
+        .one(db)
+        .await?)
+}
+
+pub async fn find_dynamic_command_by_name(
+    db: &DatabaseConnection,
+    guild_id: i64,
+    name: &str,
+) -> Result<Option<DiscordCommand::Model>> {
+    Ok(DiscordCommand::Entity::find()
+        .filter(DiscordCommand::Column::GuildId.eq(guild_id))
+        .filter(DiscordCommand::Column::Name.eq(name))
+        .one(db)
+        .await?)
+}
+
+pub async fn dynamic_commands_in_guild(
+    db: &DatabaseConnection,
+    guild_id: i64,
+) -> Result<Vec<DiscordCommand::Model>> {
+    Ok(DiscordCommand::Entity::find()
+        .filter(DiscordCommand::Column::GuildId.eq(guild_id))
+        .all(db)
+        .await?)
+}
+
+pub async fn insert_dynamic_command(
+    db: &DatabaseConnection,
+    guild_id: i64,
+    command_id: i64,
+    name: &str,
+    macro_id: i64,
+    creator_id: i64,
+) -> Result<DiscordCommand::Model> {
+    Ok(DiscordCommand::ActiveModel {
+        guild_id: Set(guild_id),
+        command_id: Set(command_id),
+        name: Set(name.to_owned()),
+        macro_id: Set(macro_id),
+        creator_id: Set(creator_id),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?)
+}
+
+pub async fn delete_dynamic_command(db: &DatabaseConnection, id: i64) -> Result<()> {
+    DiscordCommand::Entity::delete_by_id(id).exec(db).await?;
+    Ok(())
+}
+
+/// Discord command ids of all dynamic commands (so static sync never wipes them).
+pub async fn all_dynamic_command_ids(db: &DatabaseConnection) -> Result<HashSet<u64>> {
+    let rows = DiscordCommand::Entity::find().all(db).await?;
+    Ok(rows.into_iter().map(|r| r.command_id as u64).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,5 +982,59 @@ mod tests {
 
         // canonical value for autocomplete
         assert_eq!(macro_value(&hits[0]), "alice-renamed/default/hello");
+    }
+
+    #[tokio::test]
+    async fn dynamic_commands() {
+        let db = fresh_db("dynamic").await;
+        let alice: i64 = 111;
+        let bob: i64 = 222;
+        let owner = get_or_create_owner(&db, alice, "alice", false).await.unwrap();
+        get_or_create_owner(&db, bob, "bob", false).await.unwrap();
+        let g = default_group(&db, &owner).await.unwrap();
+        add_macro(&db, g.id, alice, "hello", "hi").await;
+        let m = find_macro_in_group(&db, g.id, "hello").await.unwrap().unwrap();
+
+        let row = insert_dynamic_command(&db, 999, 5001, "hello", m.id, alice)
+            .await
+            .unwrap();
+        assert_eq!(
+            find_dynamic_command(&db, 5001).await.unwrap().unwrap().macro_id,
+            m.id
+        );
+        assert_eq!(
+            find_dynamic_command_by_name(&db, 999, "hello")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            row.id
+        );
+        assert!(
+            find_dynamic_command_by_name(&db, 1000, "hello")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(dynamic_commands_in_guild(&db, 999).await.unwrap().len(), 1);
+
+        let (m2, g2, owner2, creator2) = macro_with_group_and_owner(&db, m.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.id, m.id);
+        assert_eq!(g2.id, g.id);
+        assert_eq!(owner2.unwrap().id, alice);
+        assert_eq!(creator2.unwrap().id, alice);
+
+        // accessible to the owner, not to a stranger
+        assert!(macro_accessible(&db, &scope_ids(alice as u64, None), m.id).await.unwrap());
+        assert!(!macro_accessible(&db, &scope_ids(bob as u64, None), m.id).await.unwrap());
+
+        let ids = all_dynamic_command_ids(&db).await.unwrap();
+        assert!(ids.contains(&5001u64));
+
+        delete_dynamic_command(&db, row.id).await.unwrap();
+        assert!(find_dynamic_command(&db, 5001).await.unwrap().is_none());
     }
 }

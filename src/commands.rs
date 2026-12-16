@@ -3,17 +3,25 @@ use crate::db::entity::prelude::{Alias, Macro, MacroGroup};
 use crate::db_interface::{self, GroupWithOwner};
 use anyhow::{Result, anyhow, bail};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter,
+};
 use serenity::all::{
-    Attachment, AuthorizingIntegrationOwner, ChannelId, CreateAllowedMentions, CreateAttachment,
-    CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, InteractionContext, MessageId,
+    Attachment, AuthorizingIntegrationOwner, ChannelId, CommandId, CommandInteraction,
+    Context as SerenityContext, CreateAllowedMentions, CreateAttachment, CreateCommand, CreateEmbed,
+    CreateEmbedAuthor, CreateEmbedFooter, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, InteractionContext,
+    Message, MessageId, ModalInteraction, UserId,
 };
 
 use crate::db_interface::{
-    accessible_groups, all_subscribable_groups, display_group, find_accessible_group,
-    find_group_ctx, find_macro_in_group, find_subscribable, get_or_create_owner, group_value,
-    macro_name_taken, macro_value, macros_in_group, owned_groups, scope_ids, search_macros,
-    subscribe, unsubscribe,
+    accessible_groups, all_subscribable_groups, delete_dynamic_command, display_group,
+    dynamic_commands_in_guild, find_accessible_group, find_dynamic_command,
+    find_dynamic_command_by_name, find_group_ctx, find_macro_in_group, find_subscribable,
+    get_or_create_owner, group_value, insert_dynamic_command, macro_accessible,
+    macro_name_taken, macro_value, macro_with_group_and_owner, macros_in_group, owned_groups,
+    scope_ids, search_macros, subscribe, unsubscribe,
 };
 
 /// Show this help menu
@@ -105,92 +113,108 @@ pub async fn r#macro(
     //      image, and we set none), so attribution shares the message.
     //   3. bare URL in content     — native preview, but a text line can ride
     //      along with it, which keeps even the fallback in ONE message.
-    // Every path below is a single message: no double pings, ever.
-    let contents = top.macro_.contents.trim().to_owned();
+    // Every path in `build_macro_reply` is a single message: no double pings, ever.
+    let reply = build_macro_reply(
+        ctx.serenity_context(),
+        invoker_name,
+        invoker_avatar,
+        ctx.author().id,
+        &display,
+        creator,
+        &top.macro_.contents,
+    )
+    .await;
+    ctx.send(reply).await?;
+    Ok(())
+}
+
+/// Build the (always single-message) reply for a macro invocation. Shared
+/// between `/macro` + `/mm` (poise) and dynamic per-macro slash commands
+/// (raw serenity interactions). Discord CDN links are resolved live so
+/// expired-but-alive attachment URLs still render.
+async fn build_macro_reply(
+    sctx: &SerenityContext,
+    invoker_name: String,
+    invoker_avatar: String,
+    invoker_id: UserId,
+    display: &str,
+    creator: &str,
+    contents: &str,
+) -> poise::CreateReply {
+    let contents = contents.trim();
     let attribution_embed = CreateEmbed::default()
         .description(format!("**{display}** · by **{creator}**"))
         .author(CreateEmbedAuthor::new(invoker_name.clone()).icon_url(invoker_avatar.clone()));
 
-    if let Some(url) = single_url(&contents) {
-        // `cdn.discordapp.com/attachments/...` links carry a signed
-        // `?ex=<hex unix expiry>` param: the URL *looks* dead once that
-        // lapses, and is only truly dead if the source message was deleted.
-        // So resolve Discord CDN links through the API first — a live
-        // attachment hands us a freshly-signed URL, the authoritative
-        // content-type, and the real size, which beats extension guessing
-        // and never re-hosts a 404 body as a "video". When we can't resolve
-        // (deleted, no access, or just an expired token on a link we can't
-        // see), we post the canonical (query-stripped) URL: Discord re-signs
-        // attachment URLs itself when embedding bare links.
-        let live = resolve_discord_attachment(&ctx, url).await;
-        let media_url = live
-            .as_ref()
-            .map(|a| a.url.clone())
-            .unwrap_or_else(|| canonical_url(url));
-        let content_type = live
-            .as_ref()
-            .and_then(|a| a.content_type.clone())
-            .or_else(|| guess_content_type(url));
-        let is_gif = content_type.as_deref() == Some("image/gif");
-        let is_image = !is_gif && content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"));
-        let is_video = content_type.as_deref().is_some_and(|ct| ct.starts_with("video/"));
-        let small_enough = live.as_ref().is_none_or(|a| u64::from(a.size) <= MAX_MEDIA_BYTES);
+    let Some(url) = single_url(contents) else {
+        return poise::CreateReply::default()
+            .content(ellipsize(contents.to_owned(), 1990))
+            .allowed_mentions(CreateAllowedMentions::default())
+            .embed(attribution_embed);
+    };
 
-        if is_image {
-            let embed = CreateEmbed::default()
-                .url(media_url.clone())
-                .image(media_url)
-                .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
-                .footer(CreateEmbedFooter::new(format!("{display} · by {creator}")));
-            ctx.send(
-                poise::CreateReply::default()
-                    .allowed_mentions(CreateAllowedMentions::default())
-                    .embed(embed),
-            )
-            .await?;
-        } else if (is_video || is_gif) && small_enough {
-            // GIFs render *static* inside embed images, and videos can't go
-            // in embeds at all — but an attachment gets the native player and
-            // coexists with the attribution embed in one message. Re-host the
-            // bytes ourselves when they fit Discord's upload cap.
-            let bytes = match &live {
-                Some(a) => a.download().await.ok(),
-                None => download_media(&media_url).await,
-            };
-            if let Some(bytes) = bytes {
-                let filename = live
-                    .as_ref()
-                    .map(|a| a.filename.clone())
-                    .unwrap_or_else(|| filename_from_url(url));
-                let attachment = CreateAttachment::bytes(bytes, filename);
-                ctx.send(
-                    poise::CreateReply::default()
-                        .attachment(attachment)
-                        .allowed_mentions(CreateAllowedMentions::default())
-                        .embed(attribution_embed),
-                )
-                .await?;
-            } else {
-                send_url_fallback(ctx, &media_url, &display, &creator).await?;
-            }
+    // `cdn.discordapp.com/attachments/...` links carry a signed
+    // `?ex=<hex unix expiry>` param: the URL *looks* dead once that
+    // lapses, and is only truly dead if the source message was deleted.
+    // So resolve Discord CDN links through the API first — a live
+    // attachment hands us a freshly-signed URL, the authoritative
+    // content-type, and the real size, which beats extension guessing
+    // and never re-hosts a 404 body as a "video". When we can't resolve
+    // (deleted, no access, or just an expired token on a link we can't
+    // see), we post the canonical (query-stripped) URL: Discord re-signs
+    // attachment URLs itself when embedding bare links.
+    let live = resolve_discord_attachment(sctx, url).await;
+    let media_url = live
+        .as_ref()
+        .map(|a| a.url.clone())
+        .unwrap_or_else(|| canonical_url(url));
+    let content_type = live
+        .as_ref()
+        .and_then(|a| a.content_type.clone())
+        .or_else(|| guess_content_type(url));
+    let is_gif = content_type.as_deref() == Some("image/gif");
+    let is_image = !is_gif && content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"));
+    let is_video = content_type.as_deref().is_some_and(|ct| ct.starts_with("video/"));
+    let small_enough = live.as_ref().is_none_or(|a| u64::from(a.size) <= MAX_MEDIA_BYTES);
+
+    if is_image {
+        let embed = CreateEmbed::default()
+            .url(media_url.clone())
+            .image(media_url)
+            .author(CreateEmbedAuthor::new(invoker_name).icon_url(invoker_avatar))
+            .footer(CreateEmbedFooter::new(format!("{display} · by {creator}")));
+        poise::CreateReply::default()
+            .allowed_mentions(CreateAllowedMentions::default())
+            .embed(embed)
+    } else if (is_video || is_gif) && small_enough {
+        // GIFs render *static* inside embed images, and videos can't go
+        // in embeds at all — but an attachment gets the native player and
+        // coexists with the attribution embed in one message. Re-host the
+        // bytes ourselves when they fit Discord's upload cap.
+        let bytes = match &live {
+            Some(a) => a.download().await.ok(),
+            None => download_media(&media_url).await,
+        };
+        if let Some(bytes) = bytes {
+            let filename = live
+                .as_ref()
+                .map(|a| a.filename.clone())
+                .unwrap_or_else(|| filename_from_url(url));
+            poise::CreateReply::default()
+                .attachment(CreateAttachment::bytes(bytes, filename))
+                .allowed_mentions(CreateAllowedMentions::default())
+                .embed(attribution_embed)
         } else {
-            // No preview we can attach (too big, not a video/gif, download
-            // failed): the URL rides in content for Discord's native preview
-            // and the attribution rides along as a small text line — still a
-            // single message, since preview suppression is caused by *embeds*,
-            // not by text.
-            send_url_fallback(ctx, &media_url, &display, &creator).await?;
+            url_fallback_reply(&media_url, display, creator, invoker_id)
         }
     } else {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(ellipsize(contents, 1990))
-                .allowed_mentions(CreateAllowedMentions::default())
-                .embed(attribution_embed),
-        )
-        .await?;
+        // No preview we can attach (too big, not a video/gif, download
+        // failed): the URL rides in content for Discord's native preview
+        // and the attribution rides along as a small text line — still a
+        // single message, since preview suppression is caused by *embeds*,
+        // not by text.
+        url_fallback_reply(&media_url, display, creator, invoker_id)
     }
-    Ok(())
 }
 
 /// If `contents` is exactly one http(s) URL, return it.
@@ -220,10 +244,7 @@ const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 /// the link is genuinely dead or unresolvable and callers fall back to
 /// posting the bare URL (Discord re-signs attachment URLs itself when it
 /// embeds bare links, if the attachment still exists).
-async fn resolve_discord_attachment(
-    ctx: &Context<'_>,
-    url: &str,
-) -> Option<Attachment> {
+async fn resolve_discord_attachment(sctx: &SerenityContext, url: &str) -> Option<Attachment> {
     let path = url.split_once(['?', '#']).map_or(url, |(p, _)| p);
     let mut segs = path
         .trim_start_matches("https://")
@@ -237,7 +258,7 @@ async fn resolve_discord_attachment(
     let filename = percent_encoding::percent_decode_str(segs.next()?)
         .decode_utf8_lossy()
         .into_owned();
-    let msg = ctx.http().get_message(channel, message).await.ok()?;
+    let msg = sctx.http.get_message(channel, message).await.ok()?;
     msg.attachments.into_iter().find(|a| a.filename == filename)
 }
 
@@ -270,25 +291,21 @@ fn guess_content_type(url: &str) -> Option<String> {
         .map(|(_, ct)| (*ct).to_owned())
 }
 
-/// Post the URL as a bare link (Discord renders the native preview) with the
-/// attribution as a small text line in the SAME message — text doesn't
-/// suppress link previews, only embeds do, so this stays single-message.
-async fn send_url_fallback<'a>(
-    ctx: Context<'a>,
+/// Build the fallback reply: the URL as a bare link (Discord renders the
+/// native preview) with the attribution as a small text line in the SAME
+/// message — text doesn't suppress link previews, only embeds do, so this
+/// stays single-message.
+fn url_fallback_reply(
     url: &str,
     display: &str,
     creator: &str,
-) -> Result<()> {
-    ctx.send(
-        poise::CreateReply::default()
-            .content(format!(
-                "{url}\n-# **{display}** · by **{creator}** · invoked by <@{}>",
-                ctx.author().id.get()
-            ))
-            .allowed_mentions(CreateAllowedMentions::default()),
-    )
-    .await?;
-    Ok(())
+    invoker_id: UserId,
+) -> poise::CreateReply {
+    poise::CreateReply::default()
+        .content(format!(
+            "{url}\n-# **{display}** · by **{creator}** · invoked by <@{invoker_id}>"
+        ))
+        .allowed_mentions(CreateAllowedMentions::default())
 }
 
 /// Download a linked video or GIF so it can be *attached* (attachments
@@ -336,7 +353,7 @@ pub enum ContextType {
     Guild,
 }
 
-#[poise::command(slash_command, subcommands("add_macro", "delete_macro", "edit_macro", "move_macro", "alias_macro", "unalias_macro", "list_macros", "group"))]
+#[poise::command(slash_command, subcommands("add_macro", "delete_macro", "edit_macro", "move_macro", "alias_macro", "unalias_macro", "list_macros", "group", "macro_command"))]
 pub async fn macros(_ctx: Context<'_>) -> Result<()> {
     bail!("Dummy parent command shouldn't ever be called directly.")
 }
@@ -1130,6 +1147,472 @@ pub async fn unsubscribe_macro(
     Ok(())
 }
 
+// --- context menus: save a message as a macro ------------------------------
+
+/// The "Save as macro" modal. Field names become the components' custom ids;
+/// `Option` fields render as optional inputs.
+#[derive(poise::Modal)]
+#[name = "Save as macro"]
+struct SaveMacroModal {
+    #[name = "Macro name"]
+    #[placeholder = "What should this macro be called?"]
+    #[max_length = 200]
+    name: String,
+    #[name = "Group (optional)"]
+    #[placeholder = "group or owner/group — blank saves into your default group"]
+    #[max_length = 200]
+    group: Option<String>,
+}
+
+/// Save this message's text as a macro
+#[poise::command(context_menu_command = "Save as macro (text)")]
+pub async fn save_macro_text(ctx: Context<'_>, message: Message) -> Result<()> {
+    let modal = <SaveMacroModal as poise::Modal>::create(
+        Some(SaveMacroModal {
+            name: default_macro_name(&message_text(&message)),
+            group: None,
+        }),
+        format!("mm-save:text:{}:{}", message.channel_id, message.id),
+    );
+    ctx.interaction
+        .create_response(ctx.serenity_context(), modal)
+        .await?;
+    Ok(())
+}
+
+/// Save this message's first attachment URL as a media macro
+#[poise::command(context_menu_command = "Save as macro (attachment)")]
+pub async fn save_macro_attachment(ctx: Context<'_>, message: Message) -> Result<()> {
+    let Some(att) = message.attachments.first() else {
+        bail!("That message has no attachments.");
+    };
+    let stem = att
+        .filename
+        .rsplit_once('.')
+        .map_or_else(|| att.filename.clone(), |(s, _)| s.to_owned());
+    let modal = <SaveMacroModal as poise::Modal>::create(
+        Some(SaveMacroModal {
+            name: clip(&stem, 40),
+            group: None,
+        }),
+        format!("mm-save:att:{}:{}", message.channel_id, message.id),
+    );
+    ctx.interaction
+        .create_response(ctx.serenity_context(), modal)
+        .await?;
+    Ok(())
+}
+
+fn message_text(msg: &Message) -> String {
+    if !msg.content.trim().is_empty() {
+        return msg.content.clone();
+    }
+    // Fall back to embedded rich text (e.g. bot embeds, forwarded content).
+    msg.embeds
+        .iter()
+        .filter_map(|e| e.description.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Sensible default macro name for a saved message: its first non-empty line.
+fn default_macro_name(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    clip(line, 40)
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+async fn respond_ephemeral(
+    sctx: &SerenityContext,
+    mi: &ModalInteraction,
+    text: &str,
+) -> Result<()> {
+    mi.create_response(
+        sctx,
+        CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new()
+                .ephemeral(true)
+                .content(text.to_owned()),
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Handle a submitted `mm-save:` modal from a context-menu "Save as macro"
+/// action. Stateless: the custom id carries `{kind}:{channel}:{message}` and
+/// the source message is re-fetched, so restarts don't orphan open modals.
+pub async fn handle_save_modal(
+    sctx: &SerenityContext,
+    db: &DatabaseConnection,
+    mi: &ModalInteraction,
+) -> Result<()> {
+    let mut parts = mi.data.custom_id.split(':');
+    if parts.next() != Some("mm-save") {
+        return Ok(()); // not ours
+    }
+    let Some(kind) = parts.next() else { return Ok(()) };
+    let (Some(channel), Some(message)) = (parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>()) else {
+        return Ok(());
+    };
+    let channel = ChannelId::new(channel);
+    let message = MessageId::new(message);
+
+    let Ok(msg) = sctx.http.get_message(channel, message).await else {
+        respond_ephemeral(sctx, mi, "Couldn't find that message anymore — was it deleted?").await?;
+        return Ok(());
+    };
+
+    let Ok(parsed) = <SaveMacroModal as poise::Modal>::parse(mi.data.clone()) else {
+        respond_ephemeral(sctx, mi, "Couldn't parse that form.").await?;
+        return Ok(());
+    };
+    let name = parsed.name.trim().to_owned();
+    let group_ref = parsed.group.as_deref().unwrap_or("").trim().to_owned();
+
+    let contents = match kind {
+        "text" => {
+            let text = message_text(&msg);
+            if text.is_empty() {
+                respond_ephemeral(sctx, mi, "That message has no text to save.").await?;
+                return Ok(());
+            }
+            text
+        }
+        "att" => {
+            let Some(att) = msg.attachments.first() else {
+                respond_ephemeral(sctx, mi, "That message has no attachments.").await?;
+                return Ok(());
+            };
+            // Canonical (query-stripped) URL: `?ex=` signatures expire, but
+            // `/macro` re-resolves live CDN links at invocation time.
+            canonical_url(&att.url)
+        }
+        _ => return Ok(()),
+    };
+
+    if name.is_empty() || name.contains('/') {
+        respond_ephemeral(sctx, mi, "Macro names must be non-empty and can't contain `/`.")
+            .await?;
+        return Ok(());
+    }
+
+    let ids = scope_ids(mi.user.id.get(), mi.guild_id.map(|g| g.get()));
+    let owner = get_or_create_owner(db, mi.user.id.get() as i64, &mi.user.name, false).await?;
+    let group = if group_ref.is_empty() {
+        db_interface::default_group(db, &owner).await?
+    } else {
+        let Some(found) = find_group_ctx(db, &ids, &group_ref).await? else {
+            respond_ephemeral(
+                sctx,
+                mi,
+                &format!("No group you own found matching `{group_ref}`."),
+            )
+            .await?;
+            return Ok(());
+        };
+        if found.owner.is_server
+            && !mi.member
+                .as_ref()
+                .and_then(|m| m.permissions)
+                .is_some_and(|p| p.manage_guild())
+        {
+            respond_ephemeral(
+                sctx,
+                mi,
+                "You need the Manage Server permission to save into server groups.",
+            )
+            .await?;
+            return Ok(());
+        }
+        found.group
+    };
+
+    if macro_name_taken(db, group.id, &name).await? {
+        respond_ephemeral(
+            sctx,
+            mi,
+            &format!("`{name}` already exists in `{}`.", display_group(&group, &owner)),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    db_interface::add_macro(db, group.id, mi.user.id.get() as i64, &name, &contents).await?;
+    respond_ephemeral(
+        sctx,
+        mi,
+        &format!(
+            "Saved `{name}` into `{}` — invoke it with `/macro {name}`.",
+            display_group(&group, &owner)
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+// --- dynamic per-macro slash commands ---------------------------------------
+
+/// Manage per-macro slash command shortcuts (`/macros command add|remove|list`).
+#[poise::command(slash_command, rename = "command", subcommands("command_add", "command_remove", "command_list"))]
+pub async fn macro_command(_ctx: Context<'_>) -> Result<()> {
+    bail!("Dummy parent command shouldn't ever be called directly.")
+}
+
+/// Discord slash command names: lowercase a-z0-9, `-` and `_`, max 32.
+fn sanitize_command_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_sep = false;
+    for c in raw.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_sep = false;
+        } else if matches!(c, '-' | '_' | ' ') && !last_sep && !out.is_empty() {
+            out.push('-');
+            last_sep = true;
+        }
+    }
+    while out.ends_with(['-', '_']) {
+        out.pop();
+    }
+    if out.len() > 32 {
+        out.truncate(32); // builder only ever pushes ASCII, so byte-cut is safe
+        while out.ends_with(['-', '_']) {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// Create a server slash command that runs one of your macros.
+#[poise::command(slash_command, rename = "add")]
+pub async fn command_add(
+    ctx: Context<'_>,
+    #[description = "The macro to bind (name, group/name or owner/group/name)"]
+    #[autocomplete = "macro_autocomplete"]
+    name: String,
+    #[description = "Command name (defaults to the macro name)"] command_name: Option<String>,
+) -> Result<()> {
+    let gid = ctx
+        .guild_id()
+        .ok_or_else(|| anyhow!("Slash shortcuts live in servers — run this in one."))?;
+    let db = &ctx.data().db;
+
+    // Resolve exactly like an invocation would, across all accessible groups.
+    let matches = search_macros(db, &ids(&ctx), &name, 25).await?;
+    let Some(top) = matches.first() else {
+        bail!("No macro found matching `{name}`.");
+    };
+    if matches.len() > 1 && matches[1].score == top.score {
+        let list = matches
+            .iter()
+            .map(|m| format!("`{}`", db_interface::macro_display(m, &matches)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Multiple macros match `{name}` — be more specific:\n{list}");
+    }
+    let display = db_interface::macro_display(top, &matches);
+
+    let cmd_name = sanitize_command_name(command_name.as_deref().unwrap_or(&top.macro_.name));
+    if cmd_name.is_empty() {
+        bail!(
+            "`{}` can't become a slash command name — give `command_name` explicitly.",
+            top.macro_.name
+        );
+    }
+    if find_dynamic_command_by_name(db, gid.get() as i64, &cmd_name)
+        .await?
+        .is_some()
+    {
+        bail!(
+            "`/{cmd_name}` is already bound in this server — remove it first with `/macros command remove {cmd_name}`."
+        );
+    }
+    let existing = ctx.http().get_guild_commands(gid).await?;
+    if existing
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(&cmd_name))
+    {
+        bail!("There's already a `/{cmd_name}` command in this server — pick another name.");
+    }
+
+    let created = ctx
+        .http()
+        .create_guild_command(
+            gid,
+            &CreateCommand::new(cmd_name.clone())
+                .description(ellipsize(format!("Runs macro {display}"), 100)),
+        )
+        .await?;
+    insert_dynamic_command(
+        db,
+        gid.get() as i64,
+        created.id.get() as i64,
+        &cmd_name,
+        top.macro_.id,
+        ctx.author().id.get() as i64,
+    )
+    .await?;
+    ctx.reply(format!(
+        "Created `/{cmd_name}` → runs **{display}**. Everyone who can access the macro can run it; access is checked when it's used."
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Remove a slash command shortcut from this server.
+#[poise::command(slash_command, rename = "remove")]
+pub async fn command_remove(
+    ctx: Context<'_>,
+    #[description = "Command name to remove (with or without the leading /)"] name: String,
+) -> Result<()> {
+    let gid = ctx
+        .guild_id()
+        .ok_or_else(|| anyhow!("Slash shortcuts live in servers — run this in one."))?;
+    let db = &ctx.data().db;
+    let cmd_name = sanitize_command_name(name.trim().trim_start_matches('/'));
+    let row = find_dynamic_command_by_name(db, gid.get() as i64, &cmd_name)
+        .await?
+        .ok_or_else(|| anyhow!("No macro shortcut `/{cmd_name}` is bound in this server."))?;
+    if row.creator_id != ctx.author().id.get() as i64 {
+        can_add_to_guild(&ctx)?;
+    }
+    // The Discord command may already be gone (deleted in the dashboard);
+    // ignore that and clean up our row regardless.
+    let _ = ctx
+        .http()
+        .delete_guild_command(gid, CommandId::new(row.command_id as u64))
+        .await;
+    delete_dynamic_command(db, row.id).await?;
+    ctx.reply(format!("Removed `/{cmd_name}`."))
+        .await?;
+    Ok(())
+}
+
+/// List the slash command shortcuts bound in this server.
+#[poise::command(slash_command, rename = "list")]
+pub async fn command_list(ctx: Context<'_>) -> Result<()> {
+    let Some(gid) = ctx.guild_id() else {
+        bail!("Slash shortcuts live in servers — run this in one.");
+    };
+    let db = &ctx.data().db;
+    let rows = dynamic_commands_in_guild(db, gid.get() as i64).await?;
+    if rows.is_empty() {
+        bail!("No slash shortcuts in this server yet. Add one with `/macros command add`.");
+    }
+    let mut s = String::new();
+    for row in rows {
+        let target = match macro_with_group_and_owner(db, row.macro_id).await? {
+            Some((m, g, Some(owner), _)) => {
+                format!("{} · `{}`", display_group(&g, &owner), m.name)
+            }
+            Some((m, ..)) => format!("`{}`", m.name),
+            None => "(macro deleted — clean up with `/macros command remove`)".to_owned(),
+        };
+        s.push_str(&format!("• `/{}` → {target}\n", row.name));
+    }
+    ctx.reply(ellipsize(s, 4000)).await?;
+    Ok(())
+}
+
+/// Handle a slash interaction for a dynamic (per-macro) shortcut command.
+/// Returns `true` if the interaction was one of ours (and answered).
+pub async fn handle_dynamic(
+    sctx: &SerenityContext,
+    db: &DatabaseConnection,
+    interaction: &CommandInteraction,
+) -> Result<bool> {
+    let Some(gid) = interaction.guild_id else {
+        return Ok(false);
+    };
+    let Some(row) = find_dynamic_command(db, interaction.data.id.get() as i64).await? else {
+        return Ok(false);
+    };
+
+    let ids = scope_ids(interaction.user.id.get(), Some(gid.get()));
+    let macro_ = macro_with_group_and_owner(db, row.macro_id).await?;
+    let accessible = match &macro_ {
+        Some((m, ..)) => macro_accessible(db, &ids, m.id).await?,
+        None => false,
+    };
+
+    // Defer with the final visibility up front: ephemeral must be decided at
+    // defer time, or Discord rejects ephemeral follow-ups later.
+    interaction
+        .create_response(
+            sctx,
+            CreateInteractionResponse::Defer(
+                CreateInteractionResponseMessage::new().ephemeral(!accessible),
+            ),
+        )
+        .await?;
+
+    let Some((m, g, owner, creator)) = macro_ else {
+        interaction
+            .create_followup(
+                sctx,
+                CreateInteractionResponseFollowup::new().content(
+                    "That macro has been deleted — this shortcut can go with `/macros command remove`.",
+                ),
+            )
+            .await?;
+        return Ok(true);
+    };
+    let display = display_group(&g, owner.as_ref().ok_or_else(|| anyhow!("missing group owner"))?);
+    if !accessible {
+        interaction
+            .create_followup(
+                sctx,
+                CreateInteractionResponseFollowup::new().content(format!(
+                    "You can't run `{display}` — subscribe with `/macros group subscribe` or get access from its owner."
+                )),
+            )
+            .await?;
+        return Ok(true);
+    }
+
+    let creator_name = creator.map(|c| c.name).unwrap_or_else(|| "unknown".to_owned());
+    let invoker_name = interaction
+        .member
+        .as_ref()
+        .map(|m| m.display_name().to_owned())
+        .unwrap_or_else(|| interaction.user.display_name().to_owned());
+    let invoker_avatar = interaction
+        .member
+        .as_ref()
+        .and_then(|m| m.avatar_url())
+        .or_else(|| interaction.user.avatar_url())
+        .unwrap_or_else(|| interaction.user.default_avatar_url());
+
+    let reply = build_macro_reply(
+        sctx,
+        invoker_name,
+        invoker_avatar,
+        interaction.user.id,
+        &display,
+        &creator_name,
+        &m.contents,
+    )
+    .await;
+    interaction
+        .create_followup(
+            sctx,
+            reply.to_slash_followup_response(CreateInteractionResponseFollowup::new()),
+        )
+        .await?;
+    Ok(true)
+}
+
 // --- autocompletes --------------------------------------------------------
 
 pub async fn macro_autocomplete(ctx: Context<'_>, partial: &str) -> Vec<String> {
@@ -1208,11 +1691,13 @@ fn filter_values<I: Iterator<Item = String>>(values: I, partial: &str) -> Vec<St
 /// Re-register all slash commands with Discord.
 #[poise::command(slash_command, owners_only)]
 pub async fn register(ctx: Context<'_>) -> Result<()> {
+    let dynamic_ids = db_interface::all_dynamic_command_ids(&ctx.data().db).await?;
     let reg = crate::common::sync_commands(
         ctx.as_ref(),
         ctx.framework().options.commands.as_slice(),
         true,
         ctx.data().guild_id,
+        &dynamic_ids,
     )
     .await?;
     ctx.say(format!("{} commands registered!", reg.len()))
