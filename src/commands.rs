@@ -85,6 +85,15 @@ pub async fn r#macro(
         return Ok(());
     }
 
+    // Best-effort usage telemetry (feeds autocomplete recency + tiebreakers).
+    let _ = db_interface::record_usage(
+        &ctx.data().db,
+        ctx.author().id.get() as i64,
+        &ctx.author().name,
+        top.macro_.id,
+    )
+    .await;
+
     let display = db_interface::macro_display(top, &matches);
     let creator = top
         .creator
@@ -1580,6 +1589,15 @@ pub async fn handle_dynamic(
             .await?;
         return Ok(true);
     }
+
+    // Best-effort usage telemetry, same as the /macro + /mm path.
+    let _ = db_interface::record_usage(
+        db,
+        interaction.user.id.get() as i64,
+        &interaction.user.name,
+        m.id,
+    )
+    .await;
 
     let creator_name = creator.map(|c| c.name).unwrap_or_else(|| "unknown".to_owned());
     let invoker_name = interaction

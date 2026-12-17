@@ -39,10 +39,14 @@ async fn main() -> Result<()> {
 
     // FrameworkOptions contains all of poise's configuration option in one struct
     // Every option can be omitted to use its default value
-    // Discord has no command aliases, so `/mm` is the same command object
-    // rebuilt under a shorter name.
+    // Discord has no command aliases, so `/mm` and `/mms` are the same command
+    // trees rebuilt under shorter names. (Discord counts top-level commands
+    // against its limit regardless of subcommand count, so each alias costs
+    // exactly one registration.)
     let mut mm = commands::r#macro();
     mm.name = "mm".into();
+    let mut mms = commands::macros();
+    mms.name = "mms".into();
     let options = poise::FrameworkOptions {
         commands: vec![
             commands::help(),
@@ -51,6 +55,7 @@ async fn main() -> Result<()> {
             commands::r#macro(),
             mm,
             commands::macros(),
+            mms,
             commands::save_macro_text(),
             commands::save_macro_attachment(),
         ],

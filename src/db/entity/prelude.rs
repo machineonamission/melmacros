@@ -3,6 +3,7 @@
 pub use super::alias as Alias;
 pub use super::discord_command as DiscordCommand;
 pub use super::macro_group as MacroGroup;
+pub use super::macro_usage as MacroUsage;
 pub use super::melmacro as Macro;
 pub use super::owner as Owner;
 pub use super::subscription as Subscription;

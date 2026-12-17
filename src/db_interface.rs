@@ -9,6 +9,7 @@
 use crate::db::entity::prelude::*;
 use anyhow::Result;
 use sea_orm::ActiveValue::Set;
+use sea_orm::entity::prelude::{ChronoUtc, DateTimeUtc};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
@@ -449,18 +450,15 @@ pub async fn search_macros(
     limit: usize,
 ) -> Result<Vec<MacroMatch>> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Ok(vec![]);
-    }
     let segments: Vec<&str> = query
         .split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    if segments.is_empty() {
-        return Ok(vec![]);
-    }
-    let name_segment = segments[segments.len() - 1];
+    // A blank query means "show me my macros" (autocomplete with the field
+    // empty): every visible macro matches, ranked below by recent use instead
+    // of relevance.
+    let name_segment = segments.last().copied().unwrap_or("");
     let group_segment = if segments.len() >= 2 {
         Some(segments[segments.len() - 2])
     } else {
@@ -505,41 +503,44 @@ pub async fn search_macros(
         };
         let aliases = alias_map.remove(&m.id).unwrap_or_default();
 
-        // name / alias scoring
-        let mut score = score_text(name_segment, &m.name);
+        // name / alias scoring (skipped for a blank query: everything matches)
+        let mut score = 0;
         let mut matched_alias = None;
-        for a in &aliases {
-            let s = score_text(name_segment, &a.name);
-            if s.saturating_sub(5) > score {
-                score = s.saturating_sub(5); // alias match, slightly behind a name match
-                matched_alias = Some(a.name.clone());
+        if !segments.is_empty() {
+            score = score_text(name_segment, &m.name);
+            for a in &aliases {
+                let s = score_text(name_segment, &a.name);
+                if s.saturating_sub(5) > score {
+                    score = s.saturating_sub(5); // alias match, slightly behind a name match
+                    matched_alias = Some(a.name.clone());
+                }
             }
-        }
 
-        if let Some(gs) = group_segment {
-            // explicit group constraint: must match
-            let s = group_segment_score(gs, &gwo.group);
-            if s == 0 {
-                continue;
+            if let Some(gs) = group_segment {
+                // explicit group constraint: must match
+                let s = group_segment_score(gs, &gwo.group);
+                if s == 0 {
+                    continue;
+                }
+                score += s;
+            } else if score == 0 {
+                // no slashes in the query: weak fallback to group name matches
+                // (single-segment queries are name/alias searches per searchspec.md,
+                // but typing a group name should still surface the group's macros)
+                score = group_segment_score(name_segment, &gwo.group) / 4;
+                if score == 0 {
+                    continue;
+                }
             }
-            score += s;
-        } else if score == 0 {
-            // no slashes in the query: weak fallback to group name matches
-            // (single-segment queries are name/alias searches per searchspec.md,
-            // but typing a group name should still surface the group's macros)
-            score = group_segment_score(name_segment, &gwo.group) / 4;
-            if score == 0 {
-                continue;
-            }
-        }
 
-        if let Some(os) = owner_segment {
-            // explicit owner constraint: must match
-            let s = owner_score(os, &gwo.owner);
-            if s == 0 {
-                continue;
+            if let Some(os) = owner_segment {
+                // explicit owner constraint: must match
+                let s = owner_score(os, &gwo.owner);
+                if s == 0 {
+                    continue;
+                }
+                score += s;
             }
-            score += s;
         }
 
         if gwo.owned {
@@ -559,12 +560,33 @@ pub async fn search_macros(
         });
     }
 
+    // Usage-aware ordering (ids[0] is always the acting user per scope_ids).
+    let usage = usage_for_user(db, ids[0]).await?;
+    let last_used = |m: &MacroMatch| usage.get(&m.macro_.id).map(|u| u.last_used);
+    let use_count = |m: &MacroMatch| usage.get(&m.macro_.id).map(|u| u.use_count).unwrap_or(0);
+
     out.sort_by(|a, b| {
         b.score.cmp(&a.score).then_with(|| {
-            a.macro_
-                .name
-                .to_lowercase()
-                .cmp(&b.macro_.name.to_lowercase())
+            if segments.is_empty() {
+                // Blank query: most recently used first; never-used macros
+                // fall to the bottom in creation order (id asc).
+                last_used(b)
+                    .cmp(&last_used(a))
+                    .then_with(|| use_count(b).cmp(&use_count(a)))
+                    .then_with(|| a.macro_.id.cmp(&b.macro_.id))
+            } else {
+                // Equal relevance: prefer the more-used macro, then the more
+                // recently used, then alphabetical.
+                use_count(b)
+                    .cmp(&use_count(a))
+                    .then_with(|| last_used(b).cmp(&last_used(a)))
+                    .then_with(|| {
+                        a.macro_
+                            .name
+                            .to_lowercase()
+                            .cmp(&b.macro_.name.to_lowercase())
+                    })
+            }
         })
     });
     out.truncate(limit);
@@ -675,6 +697,59 @@ pub fn macro_display(m: &MacroMatch, all: &[MacroMatch]) -> String {
 }
 
 // --- tests --------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Usage tracking (powers autocomplete recency + search tiebreakers)
+// ---------------------------------------------------------------------------
+
+/// Record one invocation of `macro_id` by `user_id`: creates the owner row if
+/// needed (the FK wants it and it keeps owner names fresh), bumps `use_count`,
+/// and stamps `last_used`. Best-effort at call sites — a failed record should
+/// never fail an invocation.
+pub async fn record_usage(
+    db: &DatabaseConnection,
+    user_id: i64,
+    user_name: &str,
+    macro_id: i64,
+) -> Result<()> {
+    get_or_create_owner(db, user_id, user_name, false).await?;
+    let now = ChronoUtc::now();
+    let existing = MacroUsage::Entity::find()
+        .filter(MacroUsage::Column::UserId.eq(user_id))
+        .filter(MacroUsage::Column::MacroId.eq(macro_id))
+        .one(db)
+        .await?;
+    if let Some(u) = existing {
+        let count = u.use_count + 1;
+        let mut am = u.into_active_model();
+        am.use_count = Set(count);
+        am.last_used = Set(now);
+        am.update(db).await?;
+    } else {
+        MacroUsage::ActiveModel {
+            user_id: Set(user_id),
+            macro_id: Set(macro_id),
+            use_count: Set(1),
+            last_used: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The user's usage rows, keyed by macro id.
+pub async fn usage_for_user(
+    db: &DatabaseConnection,
+    user_id: i64,
+) -> Result<HashMap<i64, MacroUsage::Model>> {
+    let rows = MacroUsage::Entity::find()
+        .filter(MacroUsage::Column::UserId.eq(user_id))
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().map(|u| (u.macro_id, u)).collect())
+}
 
 // ---------------------------------------------------------------------------
 // Dynamic (per-macro) Discord slash commands
@@ -982,6 +1057,49 @@ mod tests {
 
         // canonical value for autocomplete
         assert_eq!(macro_value(&hits[0]), "alice-renamed/default/hello");
+    }
+
+    #[tokio::test]
+    async fn usage_tracking() {
+        let db = fresh_db("usage").await;
+        let alice: i64 = 111;
+        let bob: i64 = 222;
+        let owner = get_or_create_owner(&db, alice, "alice", false).await.unwrap();
+        get_or_create_owner(&db, bob, "bob", false).await.unwrap();
+        let g = default_group(&db, &owner).await.unwrap();
+        add_macro(&db, g.id, alice, "alpha", "1").await;
+        add_macro(&db, g.id, alice, "beta", "2").await;
+        let alpha = find_macro_in_group(&db, g.id, "alpha").await.unwrap().unwrap();
+        let beta = find_macro_in_group(&db, g.id, "beta").await.unwrap().unwrap();
+
+        record_usage(&db, alice, "alice", alpha.id).await.unwrap();
+        record_usage(&db, alice, "alice", beta.id).await.unwrap();
+        record_usage(&db, alice, "alice", beta.id).await.unwrap();
+
+        let usage = usage_for_user(&db, alice).await.unwrap();
+        assert_eq!(usage[&alpha.id].use_count, 1);
+        assert_eq!(usage[&beta.id].use_count, 2);
+
+        // blank-query search lists everything the user can see, most-recent
+        // first (beta was used last)
+        let hits = search_macros(&db, &scope_ids(alice as u64, None), "", 25)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].macro_.id, beta.id);
+        assert_eq!(hits[1].macro_.id, alpha.id);
+
+        // bob still sees nothing (and his blank-query autocomplete is empty)
+        assert!(
+            search_macros(&db, &scope_ids(bob as u64, None), "", 25)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // recording works for any user with an owner row (bob's was made above)
+        record_usage(&db, bob, "bob", alpha.id).await.unwrap();
+        assert!(usage_for_user(&db, bob).await.unwrap().contains_key(&alpha.id));
     }
 
     #[tokio::test]
