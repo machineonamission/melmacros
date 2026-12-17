@@ -2,8 +2,9 @@
 
 pub mod prelude;
 
+pub mod alias;
+pub mod discord_command;
 pub mod macro_group;
 pub mod melmacro;
 pub mod owner;
 pub mod subscription;
-pub mod alias;

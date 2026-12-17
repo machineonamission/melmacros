@@ -14,14 +14,13 @@ pub struct Model {
 
     pub is_server: bool,
 
+    // NOTE: no HasMany relations here. In sea-orm 2.0's `model` macro, a `has_many`
+    // requires the target entity to implement `Related<Owner::Entity>`, which the
+    // macro only generates for belongs_to directions that exist on the target.
+    // Nothing in db_interface uses eager-loading anyway — everything is queried
+    // explicitly via `db_interface`.
     #[sea_orm(has_many)]
     pub created_macros: HasMany<super::melmacro::Entity>,
-
-    #[sea_orm(has_many)]
-    pub created_groups: HasMany<super::macro_group::Entity>,
-
-    #[sea_orm(has_many, via = "subscription")]
-    pub subscriptions: HasMany<super::macro_group::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

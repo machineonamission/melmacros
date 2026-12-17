@@ -1,4 +1,8 @@
 /target
 config.toml
 *.sqlite
+*.db
+.backups/
 .idea
+# Vendored upstream clones for offline reference (repos downloaded by Melody)
+.references/
